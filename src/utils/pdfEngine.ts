@@ -2999,6 +2999,20 @@ export async function buildExportedPdfBytes(params: ExportRealPdfParams): Promis
   return await pdfDoc.save();
 }
 
+export function countNonWinAnsiOcrSpans(pages?: PdfPageData[]): number {
+  if (!Array.isArray(pages)) return 0;
+  let count = 0;
+  for (const p of pages) {
+    for (const sp of p?.textItems || []) {
+      const txt = String(sp?.text || '');
+      if (/[^\x00-\x7E\xA0-\xFF]/.test(txt)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
 export function sanitizeExportFileName(rawTitle?: string): string {
   const cleaned = String(rawTitle || 'document')
     .replace(/\.pdf$/i, '')

@@ -17,6 +17,7 @@ import { BookOpen, ChevronUp, Clock, Compass, Pencil, X } from 'lucide-react-nat
 import { useNoteStore } from './src/store/useNoteStore';
 import { subscribeToCrossTabStorageChanges } from './src/utils/notePersistence';
 import { initializeReminderNotificationHandler } from './src/utils/reminderNotifications';
+import { getEffectiveLockState } from './src/utils/pdfSourceLink';
 import { getNoteDisplayTitle, isOnboardingSampleNote } from './src/utils/unifiedSearch';
 import { NOTE_TYPE_LABELS, UI_MESSAGES } from './src/constants/uiMessages';
 import { useWebEscapeKey } from './src/utils/useWebEscapeKey';
@@ -205,6 +206,42 @@ export default function App() {
       unsubCrossTab();
     };
   }, []);
+
+  // 웹 브라우저 탭 제목(document.title)을 현재 화면과 동기화 (잠긴/보호된 메모 제목 마스킹)
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    let screenTitle = '홈';
+    if (activeEditorType) {
+      const activeNote = selectedNoteForDedicatedEditor
+        ? notes.find((n) => n.id === selectedNoteForDedicatedEditor.id) ??
+          selectedNoteForDedicatedEditor
+        : null;
+      const typeLabel =
+        activeEditorType === 'pdf'
+          ? 'PDF'
+          : activeEditorType === 'checklist'
+            ? '체크리스트'
+            : activeEditorType === 'canvas'
+              ? '캔버스'
+              : '메모';
+      if (activeNote) {
+        const isProtected = getEffectiveLockState(notes, activeNote).isProtected;
+        const displayTitle = isProtected
+          ? '🔒 보호된 메모'
+          : getNoteDisplayTitle(activeNote, '제목 없음');
+        screenTitle = `${typeLabel}: ${displayTitle}`;
+      } else {
+        screenTitle = `새 ${typeLabel}`;
+      }
+    } else if (isFullSearchOpen) {
+      screenTitle = '통합 검색';
+    } else if (viewMode === 'calendar') {
+      screenTitle = '달력';
+    } else if (viewMode === 'canvas') {
+      screenTitle = '캔버스';
+    }
+    document.title = `${screenTitle} · StickyCraft Pro`;
+  }, [activeEditorType, selectedNoteForDedicatedEditor, isFullSearchOpen, viewMode, notes]);
 
   if (isLoading) {
     return (

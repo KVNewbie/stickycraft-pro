@@ -22,6 +22,7 @@ import { PortablePdfBinaryEntry, base64ToUint8Array } from './pdfEngine';
 import { withCrossTabStorageLock } from './notePersistence';
 
 export const STORAGE_KEY_AUTOBACKUPS = '@stickycraft_autobackups_v1';
+export const STORAGE_KEY_AUTOBACKUPS_CORRUPTED = '@stickycraft_autobackups_corrupted_v1';
 export const STORAGE_KEY_AUTOBACKUP_ENABLED = '@stickycraft_autobackup_enabled_v1';
 export const STORAGE_KEY_EXTERNAL_BACKUP_META = '@stickycraft_last_external_backup_v1';
 
@@ -177,7 +178,12 @@ async function writeSnapshotNow(
                 list = parsed;
               }
             } catch {
-              // 손상된 스냅샷 기록은 빈 배열로 안전 복구
+              // 손상된 스냅샷 기록을 덮어쓰지 않고 별도 키에 보존 (#110)
+              try {
+                await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS_CORRUPTED, existingJson);
+              } catch {
+                // ignore quota error when quarantining corrupted JSON
+              }
               list = [];
             }
           }

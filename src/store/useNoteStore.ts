@@ -2497,7 +2497,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       ...(flashcardsChanged ? { flashcards: updatedFlashcards } : {}),
       ...uiPatch,
     });
-    // 메모 삭제가 저장소에 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리 (실패 시 재시도 큐에 보존 #107)
+    // 메모 삭제가 저장소에 성공한 뒤에만 참조 없는 PDF 원본 바이너리와 연관 위젯/링크/복습카드/알림을 정리 (#107, #109)
     for (const docId of candidateDocIds) {
       pendingPrunePdfDocIds.add(docId);
     }
@@ -2507,24 +2507,24 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           for (const docId of candidateDocIds) pendingPrunePdfDocIds.delete(docId);
           pruneUnreferencedPdfBinaries(get().notes, candidateDocIds);
         }
+        void cancelNoteReminderNotification(id);
+        AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(updatedWidgets)).catch(console.error);
+        if (linksChanged) {
+          AsyncStorage.setItem(STORAGE_KEY_CANVAS_LINKS, JSON.stringify(updatedCanvasLinks)).catch(
+            console.error
+          );
+        }
+        if (flashcardsChanged) {
+          AsyncStorage.setItem(STORAGE_KEY_FLASHCARDS, JSON.stringify(updatedFlashcards)).catch(
+            console.error
+          );
+        }
+        if (uiPatch.workspaceSession === null) {
+          AsyncStorage.removeItem(STORAGE_KEY_WORKSPACE_SESSION).catch(console.error);
+        }
+        triggerAutoBackupForState(get());
       })
       .catch(console.error);
-    void cancelNoteReminderNotification(id);
-    AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(updatedWidgets)).catch(console.error);
-    if (linksChanged) {
-      AsyncStorage.setItem(STORAGE_KEY_CANVAS_LINKS, JSON.stringify(updatedCanvasLinks)).catch(
-        console.error
-      );
-    }
-    if (flashcardsChanged) {
-      AsyncStorage.setItem(STORAGE_KEY_FLASHCARDS, JSON.stringify(updatedFlashcards)).catch(
-        console.error
-      );
-    }
-    if (uiPatch.workspaceSession === null) {
-      AsyncStorage.removeItem(STORAGE_KEY_WORKSPACE_SESSION).catch(console.error);
-    }
-    triggerAutoBackupForState(get());
   },
   emptyTrash: () => {
     const state = get();
@@ -2550,7 +2550,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       ...(flashcardsChanged ? { flashcards: updatedFlashcards } : {}),
       ...uiPatch,
     });
-    // 휴지통 비우기 저장이 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리 (실패 시 재시도 큐에 보존 #107)
+    // 휴지통 비우기 저장이 성공한 뒤에만 참조 없는 PDF 원본 바이너리와 연관 위젯/링크/복습카드/알림을 정리 (#107, #109)
     for (const docId of candidateDocIds) {
       pendingPrunePdfDocIds.add(docId);
     }
@@ -2560,26 +2560,26 @@ export const useNoteStore = create<NoteState>((set, get) => ({
           for (const docId of candidateDocIds) pendingPrunePdfDocIds.delete(docId);
           pruneUnreferencedPdfBinaries(get().notes, candidateDocIds);
         }
+        for (const deletedId of deletedIds) {
+          void cancelNoteReminderNotification(deletedId);
+        }
+        AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(updatedWidgets)).catch(console.error);
+        if (linksChanged) {
+          AsyncStorage.setItem(STORAGE_KEY_CANVAS_LINKS, JSON.stringify(updatedCanvasLinks)).catch(
+            console.error
+          );
+        }
+        if (flashcardsChanged) {
+          AsyncStorage.setItem(STORAGE_KEY_FLASHCARDS, JSON.stringify(updatedFlashcards)).catch(
+            console.error
+          );
+        }
+        if (uiPatch.workspaceSession === null) {
+          AsyncStorage.removeItem(STORAGE_KEY_WORKSPACE_SESSION).catch(console.error);
+        }
+        triggerAutoBackupForState(get());
       })
       .catch(console.error);
-    for (const deletedId of deletedIds) {
-      void cancelNoteReminderNotification(deletedId);
-    }
-    AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(updatedWidgets)).catch(console.error);
-    if (linksChanged) {
-      AsyncStorage.setItem(STORAGE_KEY_CANVAS_LINKS, JSON.stringify(updatedCanvasLinks)).catch(
-        console.error
-      );
-    }
-    if (flashcardsChanged) {
-      AsyncStorage.setItem(STORAGE_KEY_FLASHCARDS, JSON.stringify(updatedFlashcards)).catch(
-        console.error
-      );
-    }
-    if (uiPatch.workspaceSession === null) {
-      AsyncStorage.removeItem(STORAGE_KEY_WORKSPACE_SESSION).catch(console.error);
-    }
-    triggerAutoBackupForState(get());
   },
   toggleArchiveNote: (id) => {
     const state = get();

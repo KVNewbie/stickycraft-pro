@@ -56,6 +56,13 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
   const [thumbPickAnchorMap, setThumbPickAnchorMap] = useState<Record<string, number | null>>({});
   const [revealAnswerMask, setRevealAnswerMask] = useState(false);
   const [expandedErrorCategory, setExpandedErrorCategory] = useState<string | null>(null);
+  const [deletedPackUndo, setDeletedPackUndo] = useState<{
+    title: string;
+    description?: string;
+    boardId?: string;
+    items: StudyPackItem[];
+    currentIndex: number;
+  } | null>(null);
 
   useEffect(() => {
     if (!visible) return;
@@ -535,6 +542,58 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                       </View>
                     </ScrollView>
 
+                    {deletedPackUndo && (
+                      <View
+                        accessibilityRole="alert"
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          backgroundColor: '#FFFBEB',
+                          borderWidth: 1,
+                          borderColor: '#FCD34D',
+                          borderRadius: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#92400E', flex: 1 }}>
+                          &apos;{deletedPackUndo.title}&apos;({deletedPackUndo.items.length}개 항목)을 삭제했습니다.
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => {
+                            const restored = createStudyPack({
+                              title: deletedPackUndo.title,
+                              description: deletedPackUndo.description,
+                              boardId: deletedPackUndo.boardId,
+                              items: deletedPackUndo.items.map(({ id: _id, order: _ord, ...rest }) => rest),
+                            });
+                            if (restored?.id) {
+                              updateStudyPack(restored.id, {
+                                items: deletedPackUndo.items,
+                                currentIndex: deletedPackUndo.currentIndex,
+                              });
+                              selectPackAndPersist(restored.id);
+                            }
+                            setDeletedPackUndo(null);
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel="삭제한 시험 묶음 되돌리기"
+                          style={{
+                            backgroundColor: '#B45309',
+                            paddingHorizontal: 9,
+                            paddingVertical: 4,
+                            borderRadius: 6,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>
+                            되돌리기
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    )}
+
                     {activePack && packProgress && (
                       <View style={styles.playerCard}>
                         <View style={styles.playerHeader}>
@@ -542,11 +601,24 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                             진행: {packProgress.currentStepIndex + 1} / {Math.max(1, packProgress.totalSteps)}단계 (항목 완료 {packProgress.completedItems}/{packProgress.totalItems})
                           </Text>
                           <TouchableOpacity
-                            onPress={() => deleteStudyPack(activePack.id)}
+                            onPress={() => {
+                              setDeletedPackUndo({
+                                title: activePack.title,
+                                description: activePack.description,
+                                boardId: activePack.boardId,
+                                items: activePack.items.map((it) => ({ ...it })),
+                                currentIndex: activePack.currentIndex || 0,
+                              });
+                              deleteStudyPack(activePack.id);
+                            }}
                             accessibilityRole="button"
-                            accessibilityLabel="이 시험 범위 묶음 삭제"
+                            accessibilityLabel={`이 시험 범위 묶음 삭제 (${activePack.items.length}개 항목)`}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
                           >
                             <Trash2 size={14} color="#DC2626" />
+                            <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#DC2626' }}>
+                              삭제 ({activePack.items.length})
+                            </Text>
                           </TouchableOpacity>
                         </View>
 

@@ -4613,8 +4613,11 @@ test('Self-Audit Fixes: Cross-tab sync covers flashcards/smartBoards/workspaceSe
   assert.equal(useNoteStore.getState().restoreWorkspaceSession().status, 'deleted');
 
   // 영구 삭제 시 해당 메모 소속 복습 카드 및 세션 정리, 다른 라이브 메모의 카드는 보존
+  // (#109: 디스크 세션·부수 데이터 정리는 persistNotes 성공 이후 실행됨)
   useNoteStore.getState().permanentDeleteNote(noteOwnedId);
   assert.equal(useNoteStore.getState().workspaceSession, null);
+  await waitForNotesWrite();
+  await new Promise((r) => setTimeout(r, 20));
   assert.equal(storage.get('@stickycraft_workspace_session_v1') ?? null, null);
   assert.equal(
     useNoteStore.getState().flashcards.some((c) => c.id === ownedCard.id),

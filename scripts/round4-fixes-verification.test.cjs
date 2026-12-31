@@ -125,12 +125,15 @@ const {
 const {
   saveAutoBackupSnapshotNow,
   getAutoBackupHistory,
+  STORAGE_KEY_AUTOBACKUPS,
+  STORAGE_KEY_AUTOBACKUPS_CORRUPTED,
 } = require(path.join(projectRoot, 'src/utils/autoBackup.ts'));
 const {
   persistPdfBinary,
   loadPdfBinary,
   clearInMemoryPdfBinariesForReloadSimulation,
   sanitizeExportFileName,
+  countNonWinAnsiOcrSpans,
 } = require(path.join(projectRoot, 'src/utils/pdfEngine.ts'));
 const { splitHighlightSegments } = require(path.join(projectRoot, 'src/utils/unifiedSearch.ts'));
 const {
@@ -387,4 +390,77 @@ test('Round 4 #039 & #102: splitHighlightSegments handles NFD Hangul/soft-hyphen
   assert.equal(/[<>:"/\\|?*\x00-\x1F]/.test(safe), false);
   assert.ok(safe.endsWith('.pdf'));
   assert.equal(safe.endsWith('.pdf.pdf'), false);
+});
+
+test('Round 4 #110 & #061: corrupt auto-backup JSON is quarantined and non-WinAnsi OCR spans are counted', async () => {
+  // #110: corrupt JSON in auto-backup history is preserved under quarantine key
+  const brokenRaw = '{corrupt-json[';
+  storage.set(STORAGE_KEY_AUTOBACKUPS, brokenRaw);
+  await saveAutoBackupSnapshotNow(
+    {
+      schemaVersion: 2,
+      notes: [
+        {
+          id: 'q1',
+          title: '복구 테스트',
+          content: 'ok',
+          color: 'yellow',
+          decoStyle: 'minimal',
+          images: [],
+          boardId: 'work',
+          tags: [],
+          isPinned: false,
+          zIndex: 1,
+          canvasX: 0,
+          canvasY: 0,
+          rotation: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      boards: [],
+      widgets: [],
+      canvasBoardStrokes: [],
+      calendarStickers: {},
+      lunarDisplayMode: 'key_days',
+    },
+    true
+  );
+  const quarantined = storage.get(STORAGE_KEY_AUTOBACKUPS_CORRUPTED);
+  assert.ok(quarantined && quarantined.includes(brokenRaw));
+  const history = await getAutoBackupHistory();
+  assert.equal(history.length, 1);
+
+  // #061: countNonWinAnsiOcrSpans accurately distinguishes Korean/non-ASCII spans from ASCII spans
+  assert.equal(
+    countNonWinAnsiOcrSpans([
+      {
+        id: 'p1',
+        pageNumber: 1,
+        title: 'ASCII',
+        content: 'Hello',
+        textItems: [
+          { text: 'Hello 123', x: 0, y: 0, width: 10, height: 10 },
+          { text: 'Café', x: 0, y: 0, width: 10, height: 10 },
+        ],
+      },
+    ]),
+    0
+  );
+  assert.equal(
+    countNonWinAnsiOcrSpans([
+      {
+        id: 'p2',
+        pageNumber: 1,
+        title: 'Mixed',
+        content: '한글 English',
+        textItems: [
+          { text: '계약서', x: 0, y: 0, width: 10, height: 10 },
+          { text: 'Contract 2027', x: 0, y: 0, width: 10, height: 10 },
+          { text: 'Mixed 한글', x: 0, y: 0, width: 10, height: 10 },
+        ],
+      },
+    ]),
+    2
+  );
 });

@@ -256,15 +256,24 @@ export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
       }
 
       const seq = (audioNotes?.length || 0) + 1;
+      // 실제 오디오 파일이 보고하는 길이를 우선 사용 (#141)
+      const measuredDurationSec = Math.max(1, result.durationSec || secondsRef.current);
       const newAudio: AudioNote = {
         id: 'audio_' + Date.now(),
         uri: result.uri,
-        duration: Math.max(1, secondsRef.current || result.durationSec),
+        duration: measuredDurationSec,
         createdAt: Date.now(),
-        title: `녹음 ${seq}`,
+        title: result.isTemporaryPath ? `녹음 ${seq} (임시 경로)` : `녹음 ${seq}`,
       };
-      setRecorderStatus('idle');
-      setRecorderError(null);
+      if (result.isTemporaryPath) {
+        setRecorderStatus('error');
+        setRecorderError(
+          '녹음 파일을 영구 저장소로 복사하지 못해 임시 경로로 첨부되었습니다. 앱 정리 전에 외부 백업으로 보관하세요.'
+        );
+      } else {
+        setRecorderStatus('idle');
+        setRecorderError(null);
+      }
       onStopRecording(newAudio);
     } catch (err) {
       sessionRef.current = null;

@@ -220,6 +220,7 @@ import {
   isPdfBinarySessionOnly,
   getPdfBinary,
   persistPdfBinary,
+  countNonWinAnsiOcrSpans,
   PdfPasswordError,
   PdfInputSource,
 } from '../utils/pdfEngine';
@@ -4354,12 +4355,17 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
           pageCount: totalPages,
         });
       }
+      const skippedNonAsciiSpans = ok ? countNonWinAnsiOcrSpans(pdfPages) : 0;
       setExportToastMessage(
         ok
-          ? `📄 '${outName}' 실제 PDF 저장 완료! (먹칠 ${pdfRedactions.length}건 사후 검증 완료)`
+          ? `📄 '${outName}' 실제 PDF 저장 완료! (먹칠 ${pdfRedactions.length}건 사후 검증 완료)${
+              skippedNonAsciiSpans > 0
+                ? ` · 참고: 한글/비영문 OCR 스팬 ${skippedNonAsciiSpans}건은 현재 투명 검색 텍스트 레이어에서 제외됨`
+                : ''
+            }`
           : '⚠️ PDF 내보내기는 웹 브라우저 환경에서 지원됩니다.'
       );
-      setTimeout(() => setExportToastMessage(null), 3200);
+      setTimeout(() => setExportToastMessage(null), skippedNonAsciiSpans > 0 ? 4800 : 3200);
     } catch (err) {
       console.warn('Real PDF export failed:', err);
       setExportToastMessage('⚠️ PDF 생성 중 오류가 발생했습니다.');
