@@ -6,18 +6,26 @@ import {
   TouchableOpacity,
   Animated,
   Platform,
+  ActivityIndicator,
 } from 'react-native';
 import {
-  Mic,
   Square,
   Play,
   Pause,
-  RotateCcw,
   Trash2,
-  Volume2,
   X,
+  AlertCircle,
+  RotateCcw,
 } from 'lucide-react-native';
 import { AudioNote } from '../types/note';
+import { UI_MESSAGES } from '../constants/uiMessages';
+import {
+  ActiveRecordingSession,
+  AudioPlaybackController,
+  createCrossPlatformAudioPlayer,
+  isValidPlayableAudioUri,
+  startAudioRecording,
+} from '../utils/audioRecorder';
 
 interface AudioRecordingStudioProps {
   isRecording: boolean;
@@ -27,45 +35,7 @@ interface AudioRecordingStudioProps {
   onDeleteAudio?: (id: string) => void;
 }
 
-// 마이크 권한 거부/미지원 환경에서도 실제 HTMLAudioElement로 재생 가능한 16-bit PCM WAV data URL 생성
-function buildPlayableWavDataUrl(durationSec: number): string {
-  const sampleRate = 8000;
-  const totalSamples = Math.max(sampleRate, Math.min(sampleRate * 15, durationSec * sampleRate));
-  const buffer = new ArrayBuffer(44 + totalSamples * 2);
-  const view = new DataView(buffer);
-  const writeStr = (offset: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
-  };
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + totalSamples * 2, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, 'data');
-  view.setUint32(40, totalSamples * 2, true);
-
-  for (let i = 0; i < totalSamples; i++) {
-    const t = i / sampleRate;
-    const envelope = Math.exp(-3.5 * (t % 1));
-    const sample = Math.sin(2 * Math.PI * 523.25 * t) * 0.18 * envelope;
-    view.setInt16(44 + i * 2, Math.round(sample * 32767), true);
-  }
-
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)));
-  }
-  const b64 = typeof btoa === 'function' ? btoa(binary) : '';
-  return `data:audio/wav;base64,${b64}`;
-}
+type RecorderStatus = 'idle' | 'initializing' | 'recording' | 'saving' | 'error';
 
 export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
   isRecording,
@@ -74,157 +44,189 @@ export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
   audioNotes = [],
   onDeleteAudio,
 }) => {
-  // 녹음 타이머 및 마이크 레코더
+  const [recorderStatus, setRecorderStatus] = useState<RecorderStatus>('idle');
+  const [recorderError, setRecorderError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const [seconds, setSeconds] = useState(0);
+  const [showCancelPrompt, setShowCancelPrompt] = useState(false);
   const secondsRef = useRef(0);
+  const recordingStartMsRef = useRef<number>(0);
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const mediaRecorderRef = useRef<any>(null);
-  const mediaStreamRef = useRef<any>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  const sessionRef = useRef<ActiveRecordingSession | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
-  // 실제 오디오 재생 상태
+  // 실제 오디오 재생 상태 (Web HTMLAudioElement + Android/iOS expo-av 공용)
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [playProgress, setPlayProgress] = useState<number>(0);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
-  const htmlAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const playerRef = useRef<AudioPlaybackController | null>(null);
+  const activePlayingAudio = playingId
+    ? audioNotes.find((a) => a.id === playingId) || null
+    : null;
+  const activePlayingUri = activePlayingAudio?.uri || '';
+  const activePlayingDurationRef = useRef<number>(1);
+  activePlayingDurationRef.current = activePlayingAudio?.duration || 1;
 
-  const stopMediaStream = () => {
-    if (mediaStreamRef.current) {
-      try {
-        mediaStreamRef.current.getTracks().forEach((t: any) => t.stop());
-      } catch {
-        // ignore
-      }
-      mediaStreamRef.current = null;
+  const cleanupSession = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (sessionRef.current) {
+      sessionRef.current.cancel();
+      sessionRef.current = null;
     }
   };
 
-  // 녹음 시작: 실제 마이크 스트림 연결 + 타이머 및 펄스 애니메이션
+  // 녹음 시작: Web(MediaRecorder) 및 Android/iOS(expo-av) 마이크 권한·세션 확보 후 타이머 시작
   useEffect(() => {
-    let interval: any = null;
-    let cancelled = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
+    let pulseLoop: Animated.CompositeAnimation | null = null;
+    let isMounted = true;
 
-    if (isRecording) {
+    if (!isRecording) {
+      cleanupSession();
+      setRecorderStatus('idle');
+      setRecorderError(null);
+      setShowCancelPrompt(false);
       setSeconds(0);
       secondsRef.current = 0;
-      recordedChunksRef.current = [];
-
-      if (
-        Platform.OS === 'web' &&
-        typeof navigator !== 'undefined' &&
-        navigator.mediaDevices?.getUserMedia &&
-        typeof (window as any).MediaRecorder !== 'undefined'
-      ) {
-        navigator.mediaDevices
-          .getUserMedia({ audio: true })
-          .then((stream) => {
-            if (cancelled) {
-              stream.getTracks().forEach((t) => t.stop());
-              return;
-            }
-            mediaStreamRef.current = stream;
-            const MR = (window as any).MediaRecorder;
-            const recorder = new MR(stream);
-            recordedChunksRef.current = [];
-            recorder.ondataavailable = (e: any) => {
-              if (e.data && e.data.size > 0) {
-                recordedChunksRef.current.push(e.data);
-              }
-            };
-            recorder.start(200);
-            mediaRecorderRef.current = recorder;
-          })
-          .catch(() => {
-            mediaRecorderRef.current = null;
-          });
-      }
-
-      interval = setInterval(() => {
-        setSeconds((prev) => {
-          const next = prev + 1;
-          secondsRef.current = next;
-          return next;
-        });
-      }, 1000);
-
-      Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, {
-            toValue: 1.3,
-            duration: 600,
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulseAnim, {
-            toValue: 1,
-            duration: 600,
-            useNativeDriver: true,
-          }),
-        ])
-      ).start();
-    } else {
+      recordingStartMsRef.current = 0;
       pulseAnim.setValue(1);
-      stopMediaStream();
+      return;
     }
-    return () => {
-      cancelled = true;
-      if (interval) clearInterval(interval);
-    };
-  }, [isRecording]);
 
-  // 실제 오디오 재생 (HTMLAudioElement 우선 + 진행률 동기화)
+    setSeconds(0);
+    secondsRef.current = 0;
+    recordingStartMsRef.current = 0;
+    setRecorderError(null);
+    setShowCancelPrompt(false);
+
+    setRecorderStatus('initializing');
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    startAudioRecording(controller.signal)
+      .then((session) => {
+        if (!isMounted || controller.signal.aborted) {
+          session.cancel();
+          return;
+        }
+        sessionRef.current = session;
+        recordingStartMsRef.current = Date.now();
+        setRecorderStatus('recording');
+
+        interval = setInterval(() => {
+          const elapsed = Math.max(
+            0,
+            Math.floor((Date.now() - recordingStartMsRef.current) / 1000)
+          );
+          if (elapsed !== secondsRef.current) {
+            secondsRef.current = elapsed;
+            setSeconds(elapsed);
+          }
+        }, 250);
+
+        pulseLoop = Animated.loop(
+          Animated.sequence([
+            Animated.timing(pulseAnim, {
+              toValue: 1.3,
+              duration: 600,
+              useNativeDriver: true,
+            }),
+            Animated.timing(pulseAnim, {
+              toValue: 1,
+              duration: 600,
+              useNativeDriver: true,
+            }),
+          ])
+        );
+        pulseLoop.start();
+      })
+      .catch((err) => {
+        if (!isMounted || controller.signal.aborted) return;
+        setRecorderStatus('error');
+        setRecorderError(
+          err instanceof Error && err.message
+            ? err.message
+            : UI_MESSAGES.AUDIO_RECORD_START_FAILED
+        );
+      });
+
+    return () => {
+      isMounted = false;
+      if (interval) clearInterval(interval);
+      if (pulseLoop) pulseLoop.stop();
+      cleanupSession();
+    };
+  }, [isRecording, retryCount]);
+
+  // 실제 오디오 재생 (Web HTMLAudioElement & Android/iOS expo-av Audio.Sound 공용)
+  // 주의: 부모가 자동저장 등으로 새 audioNotes 배열을 넘겨주어도 현재 재생 중인 id/uri가 그대로면 재생을 끊지 않습니다.
   useEffect(() => {
-    if (htmlAudioRef.current) {
-      htmlAudioRef.current.pause();
-      htmlAudioRef.current = null;
+    if (playerRef.current) {
+      playerRef.current.dispose();
+      playerRef.current = null;
     }
+    setPlaybackError(null);
+
     if (!playingId) {
       setPlayProgress(0);
       return;
     }
 
-    const target = audioNotes.find((a) => a.id === playingId);
-    if (
-      Platform.OS === 'web' &&
-      target?.uri &&
-      (target.uri.startsWith('data:audio') ||
-        target.uri.startsWith('blob:') ||
-        target.uri.startsWith('http'))
-    ) {
-      try {
-        const a = new Audio(target.uri);
-        a.playbackRate = playbackSpeed;
-        htmlAudioRef.current = a;
-        a.ontimeupdate = () => {
-          const total = a.duration && !isNaN(a.duration) ? a.duration : target.duration || 1;
-          setPlayProgress(Math.min(1, a.currentTime / Math.max(0.1, total)));
-        };
-        a.onended = () => {
-          setPlayingId(null);
-          setPlayProgress(0);
-        };
-        a.play().catch(() => {
-          setPlayingId(null);
-        });
-        return () => {
-          a.pause();
-          a.src = '';
-        };
-      } catch {
-        // fallback below
-      }
+    if (!activePlayingUri || !isValidPlayableAudioUri(activePlayingUri)) {
+      setPlaybackError(UI_MESSAGES.AUDIO_PLAYBACK_FAILED);
+      setPlayingId(null);
+      setPlayProgress(0);
+      return;
     }
 
-    const playInterval = setInterval(() => {
-      setPlayProgress((prev) => {
-        if (prev >= 1) {
-          setPlayingId(null);
-          return 0;
-        }
-        return prev + 0.05 * playbackSpeed;
-      });
-    }, 300);
-    return () => clearInterval(playInterval);
-  }, [playingId, playbackSpeed, audioNotes]);
+    let cancelled = false;
+    const controller = createCrossPlatformAudioPlayer(activePlayingUri, {
+      initialRate: playbackSpeed,
+      fallbackDurationSec: activePlayingDurationRef.current || 1,
+      onProgress: (curSec, totalSec) => {
+        if (cancelled) return;
+        setPlayProgress(Math.min(1, curSec / Math.max(0.1, totalSec)));
+      },
+      onEnded: () => {
+        if (cancelled) return;
+        setPlayingId(null);
+        setPlayProgress(0);
+      },
+      onError: (msg) => {
+        if (cancelled) return;
+        setPlaybackError(msg || UI_MESSAGES.AUDIO_PLAYBACK_FAILED);
+        setPlayingId(null);
+        setPlayProgress(0);
+      },
+    });
+    playerRef.current = controller;
+
+    void controller.play().then((started) => {
+      if (!started && !cancelled) {
+        setPlaybackError(UI_MESSAGES.AUDIO_PLAYBACK_FAILED);
+        setPlayingId(null);
+        setPlayProgress(0);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller.dispose();
+      if (playerRef.current === controller) {
+        playerRef.current = null;
+      }
+    };
+  }, [playingId, activePlayingUri]);
+
+  useEffect(() => {
+    if (playerRef.current) {
+      void playerRef.current.setRate(playbackSpeed);
+    }
+  }, [playbackSpeed]);
 
   const formatTime = (totalSec: number) => {
     const mins = Math.floor(totalSec / 60);
@@ -232,165 +234,295 @@ export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const finalizeWithUri = (uri: string, duration: number) => {
-    const seq = (audioNotes?.length || 0) + 1;
-    const newAudio: AudioNote = {
-      id: 'audio_' + Date.now(),
-      uri,
-      duration,
-      createdAt: Date.now(),
-      title: `녹음 ${seq}`,
-    };
-    onStopRecording(newAudio);
-  };
-
-  const handleDoneRecording = () => {
-    const duration = Math.max(1, secondsRef.current || seconds);
-    const recorder = mediaRecorderRef.current;
-
-    if (recorder && recorder.state !== 'inactive') {
-      recorder.onstop = () => {
-        stopMediaStream();
-        const mime = recorder.mimeType || 'audio/webm';
-        const blob = new Blob(recordedChunksRef.current, { type: mime });
-        recordedChunksRef.current = [];
-        if (blob.size > 0 && typeof FileReader !== 'undefined') {
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const dataUrl =
-              typeof reader.result === 'string' && reader.result.startsWith('data:audio')
-                ? reader.result
-                : buildPlayableWavDataUrl(duration);
-            finalizeWithUri(dataUrl, duration);
-          };
-          reader.readAsDataURL(blob);
-        } else {
-          finalizeWithUri(buildPlayableWavDataUrl(duration), duration);
-        }
-      };
-      try {
-        recorder.stop();
-        mediaRecorderRef.current = null;
-        return;
-      } catch {
-        // fallback
-      }
+  const handleDoneRecording = async () => {
+    if (recorderStatus !== 'recording' || !sessionRef.current) {
+      setRecorderStatus('error');
+      setRecorderError(UI_MESSAGES.AUDIO_RECORD_EMPTY);
+      return;
     }
 
-    stopMediaStream();
-    finalizeWithUri(buildPlayableWavDataUrl(duration), duration);
+    const activeSession = sessionRef.current;
+    setRecorderStatus('saving');
+
+    try {
+      const result = await activeSession.stop();
+      sessionRef.current = null;
+      if (!isValidPlayableAudioUri(result.uri)) {
+        setRecorderStatus('error');
+        setRecorderError(UI_MESSAGES.AUDIO_RECORD_SAVE_FAILED);
+        return;
+      }
+
+      const seq = (audioNotes?.length || 0) + 1;
+      const newAudio: AudioNote = {
+        id: 'audio_' + Date.now(),
+        uri: result.uri,
+        duration: Math.max(1, secondsRef.current || result.durationSec),
+        createdAt: Date.now(),
+        title: `녹음 ${seq}`,
+      };
+      setRecorderStatus('idle');
+      setRecorderError(null);
+      onStopRecording(newAudio);
+    } catch (err) {
+      sessionRef.current = null;
+      setRecorderStatus('error');
+      setRecorderError(
+        err instanceof Error && err.message
+          ? err.message
+          : UI_MESSAGES.AUDIO_RECORD_SAVE_FAILED
+      );
+    }
+  };
+
+  const handleCancel = () => {
+    if (recorderStatus === 'recording' && !showCancelPrompt) {
+      setShowCancelPrompt(true);
+      return;
+    }
+    cleanupSession();
+    setShowCancelPrompt(false);
+    setRecorderStatus('idle');
+    setRecorderError(null);
+    onCancelRecording();
+  };
+
+  const handleDiscardRecording = () => {
+    cleanupSession();
+    setShowCancelPrompt(false);
+    setRecorderStatus('idle');
+    setRecorderError(null);
+    onCancelRecording();
   };
 
   const togglePlaybackSpeed = () => {
-    setPlaybackSpeed((prev) => (prev === 1.0 ? 1.25 : prev === 1.25 ? 1.5 : prev === 1.5 ? 2.0 : 1.0));
+    setPlaybackSpeed((prev) =>
+      prev === 1.0 ? 1.25 : prev === 1.25 ? 1.5 : prev === 1.5 ? 2.0 : 1.0
+    );
   };
 
   return (
     <View style={styles.container}>
-      {/* 1. 활성 녹음 중 플로팅 바 (Notewise / Goodnotes 스타일) */}
-      {isRecording && (
-        <View style={styles.floatingRecordingPill}>
+      {/* 1. 활성 녹음 중 / 권한 대기 / 저장 중 / 오류 안내 바 */}
+      {isRecording && recorderStatus === 'initializing' && (
+        <View style={styles.statusInfoPill} accessibilityLiveRegion="polite">
           <View style={styles.recordingLeft}>
-            <Animated.View
-              style={[
-                styles.recDot,
-                { transform: [{ scale: pulseAnim }] },
-              ]}
-            />
-            <Text style={styles.recLabel}>REC</Text>
-            <Text style={styles.recTimer}>{formatTime(seconds)}</Text>
+            <ActivityIndicator size="small" color="#2563EB" />
+            <View style={styles.stateChipWait}>
+              <Text style={styles.stateChipWaitText}>권한 대기</Text>
+            </View>
+            <Text style={styles.statusInfoText}>{UI_MESSAGES.AUDIO_MIC_REQUESTING}</Text>
+          </View>
+          <TouchableOpacity
+            style={styles.cancelBtn}
+            onPress={handleDiscardRecording}
+            accessibilityRole="button"
+            accessibilityLabel="녹음 취소"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <X size={16} color="#64748B" />
+          </TouchableOpacity>
+        </View>
+      )}
 
-            {/* 음성 파형 인디케이터 */}
-            <View style={styles.waveformContainer}>
-              {[10, 18, 14, 20, 12, 16, 11, 19, 13].map((h, i) => (
-                <View
-                  key={i}
-                  style={[
-                    styles.waveBar,
-                    {
-                      height: h,
-                      backgroundColor: '#EF4444',
-                    },
-                  ]}
-                />
-              ))}
+      {isRecording && (recorderStatus === 'recording' || recorderStatus === 'saving') && (
+        <View style={{ gap: 6 }}>
+          <View style={styles.floatingRecordingPill}>
+            <View style={styles.recordingLeft}>
+              <Animated.View
+                style={[styles.recDot, { transform: [{ scale: pulseAnim }] }]}
+              />
+              <Text style={styles.recLabel}>
+                {recorderStatus === 'saving' ? '저장 중' : '녹음 중'}
+              </Text>
+              <Text style={styles.recTimer} testID="studio-recording-timer">
+                {formatTime(seconds)}
+              </Text>
+
+              <View style={styles.waveformContainer}>
+                {[10, 18, 14, 20, 12, 16, 11, 19, 13].map((h, i) => (
+                  <View
+                    key={i}
+                    style={[
+                      styles.waveBar,
+                      {
+                        height: h,
+                        backgroundColor: '#EF4444',
+                      },
+                    ]}
+                  />
+                ))}
+              </View>
+            </View>
+
+            <View style={styles.recordingActions}>
+              <TouchableOpacity
+                style={[
+                  styles.stopBtn,
+                  recorderStatus === 'saving' && { opacity: 0.6 },
+                ]}
+                disabled={recorderStatus === 'saving'}
+                onPress={() => {
+                  setShowCancelPrompt(false);
+                  void handleDoneRecording();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="녹음 완료 및 저장"
+                activeOpacity={0.8}
+              >
+                <Square size={13} color="#FFFFFF" fill="#FFFFFF" />
+                <Text style={styles.stopBtnText}>
+                  {recorderStatus === 'saving' ? '저장 중' : '완료'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.cancelBtn}
+                onPress={handleCancel}
+                accessibilityRole="button"
+                accessibilityLabel="녹음 취소"
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <X size={16} color="#64748B" />
+              </TouchableOpacity>
             </View>
           </View>
 
-          <View style={styles.recordingActions}>
-            <TouchableOpacity
-              style={styles.stopBtn}
-              onPress={handleDoneRecording}
-              {...(Platform.OS === 'web' ? { onClick: handleDoneRecording } : {})}
-              activeOpacity={0.8}
-            >
-              <Square size={13} color="#FFFFFF" fill="#FFFFFF" />
-              <Text style={styles.stopBtnText}>완료</Text>
-            </TouchableOpacity>
+          {showCancelPrompt && recorderStatus === 'recording' && (
+            <View style={styles.closeConfirmBanner} testID="studio-close-confirm-prompt">
+              <Text style={styles.closeConfirmTitle}>녹음을 어떻게 처리할까요?</Text>
+              <View style={styles.closeConfirmBtns}>
+                <TouchableOpacity
+                  style={styles.closeConfirmSaveBtn}
+                  onPress={() => {
+                    setShowCancelPrompt(false);
+                    void handleDoneRecording();
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="저장하고 닫기"
+                >
+                  <Text style={styles.closeConfirmSaveText}>저장하고 닫기</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.closeConfirmKeepBtn}
+                  onPress={() => setShowCancelPrompt(false)}
+                  accessibilityRole="button"
+                  accessibilityLabel="계속 녹음"
+                >
+                  <Text style={styles.closeConfirmKeepText}>계속 녹음</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.closeConfirmDiscardBtn}
+                  onPress={handleDiscardRecording}
+                  accessibilityRole="button"
+                  accessibilityLabel="녹음 버리기"
+                >
+                  <Text style={styles.closeConfirmDiscardText}>녹음 버리기</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+        </View>
+      )}
 
+      {isRecording && recorderStatus === 'error' && (
+        <View style={styles.errorBannerCard} accessibilityRole="alert">
+          <View style={styles.errorBannerTop}>
+            <AlertCircle size={17} color="#DC2626" />
+            <Text style={styles.errorBannerTitle}>음성 녹음을 진행할 수 없습니다</Text>
+          </View>
+          <Text style={styles.errorBannerDesc}>
+            {recorderError || UI_MESSAGES.AUDIO_RECORD_START_FAILED}
+          </Text>
+          <View style={styles.errorBannerActions}>
+            {Platform.OS === 'web' && (
+              <TouchableOpacity
+                style={styles.retryBtn}
+                onPress={() => setRetryCount((c) => c + 1)}
+                accessibilityRole="button"
+                accessibilityLabel="마이크 녹음 다시 시도"
+              >
+                <RotateCcw size={13} color="#1D4ED8" />
+                <Text style={styles.retryBtnText}>다시 시도</Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity
-              style={styles.cancelBtn}
-              onPress={() => {
-                stopMediaStream();
-                onCancelRecording();
-              }}
-              {...(Platform.OS === 'web'
-                ? {
-                    onClick: () => {
-                      stopMediaStream();
-                      onCancelRecording();
-                    },
-                  }
-                : {})}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              style={styles.dismissErrorBtn}
+              onPress={handleCancel}
+              accessibilityRole="button"
+              accessibilityLabel="녹음 오류 닫기"
             >
-              <X size={15} color="#94A3B8" />
+              <Text style={styles.dismissErrorBtnText}>닫기</Text>
             </TouchableOpacity>
           </View>
         </View>
       )}
 
-      {/* 2. 녹음 완료된 오디오 플레이어 목록 (메모 상단에 깔끔하게 부착) */}
+      {/* 재생 오류 안내 */}
+      {playbackError && (
+        <View style={styles.playbackErrorRow} accessibilityRole="alert">
+          <AlertCircle size={13} color="#DC2626" />
+          <Text style={styles.playbackErrorText}>{playbackError}</Text>
+          <TouchableOpacity
+            onPress={() => setPlaybackError(null)}
+            accessibilityRole="button"
+            accessibilityLabel="재생 오류 닫기"
+          >
+            <X size={13} color="#DC2626" />
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* 2. 녹음 완료된 오디오 플레이어 목록 (실제 저장된 오디오만 표시) */}
       {audioNotes && audioNotes.length > 0 && (
         <View style={styles.playerListContainer}>
           {audioNotes.map((audio) => {
             const isPlaying = playingId === audio.id;
-            const currentSec = Math.floor((audio.duration || 10) * (isPlaying ? playProgress : 0));
-            const totalSec = audio.duration || 10;
+            const currentSec = Math.floor(
+              (audio.duration || 1) * (isPlaying ? playProgress : 0)
+            );
+            const totalSec = audio.duration || 1;
 
             return (
               <View key={audio.id} style={styles.audioPlayerTrack}>
-                {/* Play/Pause Button */}
                 <TouchableOpacity
                   style={[styles.playPauseBtn, isPlaying && styles.playPauseBtnActive]}
                   onPress={() => setPlayingId(isPlaying ? null : audio.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={isPlaying ? '음성 일시정지' : '음성 재생'}
                   activeOpacity={0.8}
                 >
                   {isPlaying ? (
                     <Pause size={14} color="#FFFFFF" fill="#FFFFFF" />
                   ) : (
-                    <Play size={14} color="#2563EB" fill="#2563EB" style={{ marginLeft: 2 }} />
+                    <Play
+                      size={14}
+                      color="#2563EB"
+                      fill="#2563EB"
+                      style={{ marginLeft: 2 }}
+                    />
                   )}
                 </TouchableOpacity>
 
-                {/* Progress & Waveform */}
                 <View style={styles.trackInfoArea}>
                   <View style={styles.trackTimeRow}>
                     <Text style={styles.trackTimerText}>
+                      {audio.title ? `${audio.title} · ` : ''}
                       {formatTime(currentSec)} / {formatTime(totalSec)}
                     </Text>
                     <TouchableOpacity
                       style={styles.speedPill}
                       onPress={togglePlaybackSpeed}
+                      accessibilityRole="button"
+                      accessibilityLabel={`재생 속도 변경 현재 ${playbackSpeed}배속`}
                     >
                       <Text style={styles.speedText}>{playbackSpeed}x</Text>
                     </TouchableOpacity>
                   </View>
 
-                  {/* Equalizer Waveform Indicator */}
                   <View style={styles.trackWaveform}>
                     {Array.from({ length: 28 }).map((_, idx) => {
-                      const isActive = (idx / 28) <= (isPlaying ? playProgress : 0);
+                      const isActive = idx / 28 <= (isPlaying ? playProgress : 0);
                       const height = 4 + (Math.sin(idx * 0.7) + 1) * 7;
                       return (
                         <View
@@ -408,14 +540,18 @@ export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
                   </View>
                 </View>
 
-                {/* Delete Audio */}
                 {onDeleteAudio && (
                   <TouchableOpacity
                     style={styles.deleteAudioBtn}
-                    onPress={() => onDeleteAudio(audio.id)}
+                    onPress={() => {
+                      if (playingId === audio.id) setPlayingId(null);
+                      onDeleteAudio(audio.id);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="녹음 항목 삭제"
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                   >
-                    <Trash2 size={13} color="#94A3B8" />
+                    <Trash2 size={14} color="#94A3B8" />
                   </TouchableOpacity>
                 )}
               </View>
@@ -430,6 +566,23 @@ export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
 const styles = StyleSheet.create({
   container: {
     width: '100%',
+  },
+  statusInfoPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#EFF6FF',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginVertical: 8,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  statusInfoText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: '#1E40AF',
   },
   floatingRecordingPill: {
     flexDirection: 'row',
@@ -447,6 +600,85 @@ const styles = StyleSheet.create({
     elevation: 8,
     borderWidth: 1.5,
     borderColor: '#FCA5A5',
+  },
+  errorBannerCard: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    marginVertical: 8,
+    gap: 6,
+  },
+  errorBannerTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  errorBannerTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#991B1B',
+  },
+  errorBannerDesc: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: '#7F1D1D',
+  },
+  errorBannerActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
+  retryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  retryBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1D4ED8',
+  },
+  dismissErrorBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  dismissErrorBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  playbackErrorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    marginBottom: 4,
+  },
+  playbackErrorText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#991B1B',
   },
   recordingLeft: {
     flexDirection: 'row',
@@ -471,6 +703,71 @@ const styles = StyleSheet.create({
     color: '#0F172A',
     fontVariant: ['tabular-nums'],
   },
+  stateChipWait: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: '#DBEAFE',
+  },
+  stateChipWaitText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#1D4ED8',
+  },
+  closeConfirmBanner: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    gap: 8,
+  },
+  closeConfirmTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  closeConfirmBtns: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  closeConfirmSaveBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#2563EB',
+  },
+  closeConfirmSaveText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  closeConfirmKeepBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  closeConfirmKeepText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#1D4ED8',
+  },
+  closeConfirmDiscardBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#FEE2E2',
+  },
+  closeConfirmDiscardText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
   waveformContainer: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -493,16 +790,16 @@ const styles = StyleSheet.create({
     gap: 5,
     backgroundColor: '#EF4444',
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: 14,
   },
   stopBtnText: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '700',
     color: '#FFFFFF',
   },
   cancelBtn: {
-    padding: 4,
+    padding: 5,
   },
   playerListContainer: {
     gap: 8,
@@ -520,9 +817,9 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   playPauseBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     backgroundColor: '#EFF6FF',
     alignItems: 'center',
     justifyContent: 'center',
@@ -540,19 +837,19 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   trackTimerText: {
-    fontSize: 10.5,
+    fontSize: 11,
     fontWeight: '600',
     color: '#475569',
     fontVariant: ['tabular-nums'],
   },
   speedPill: {
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
     backgroundColor: '#F1F5F9',
   },
   speedText: {
-    fontSize: 9.5,
+    fontSize: 10,
     fontWeight: '700',
     color: '#475569',
   },

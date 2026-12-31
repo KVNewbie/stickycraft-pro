@@ -412,6 +412,11 @@ export const FreeCanvasEditor = forwardRef<FreeCanvasEditorRef, FreeCanvasEditor
                         audioNotes.map((a) => (a.id === audio.id ? { ...a, title: newTitle } : a))
                       )
                     }
+                    onUpdateAudio={(partial) =>
+                      onUpdateAudioNotes(
+                        audioNotes.map((a) => (a.id === audio.id ? { ...a, ...partial } : a))
+                      )
+                    }
                     accentColor="#2563eb"
                   />
                 ))}
@@ -678,8 +683,7 @@ export const FreeCanvasEditor = forwardRef<FreeCanvasEditorRef, FreeCanvasEditor
                         style={styles.textBoxFontSizeBtn}
                         onPress={() => {
                           const steps = [12, 16, 20, 26, 34];
-                          const idx = steps.indexOf(boxFontSize);
-                          const next = idx >= 0 ? steps[(idx + 1) % steps.length] : 18;
+                          const next = steps.find((s) => s > boxFontSize) ?? steps[0];
                           setTextBoxes((prev) =>
                             prev.map((b) => (b.id === box.id ? { ...b, fontSize: next } : b))
                           );

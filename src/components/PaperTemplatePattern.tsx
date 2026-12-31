@@ -80,6 +80,46 @@ export const PaperTemplatePattern: React.FC<PaperTemplatePatternProps> = React.m
         `,
         backgroundSize: '24px 24px',
       };
+    } else if (template === 'music') {
+      backgroundStyle = {
+        backgroundImage: `repeating-linear-gradient(
+          to bottom,
+          transparent 0px,
+          transparent 24px,
+          rgba(15, 23, 42, 0.16) 24px,
+          rgba(15, 23, 42, 0.16) 25px,
+          transparent 25px,
+          transparent 33px,
+          rgba(15, 23, 42, 0.16) 33px,
+          rgba(15, 23, 42, 0.16) 34px,
+          transparent 34px,
+          transparent 42px,
+          rgba(15, 23, 42, 0.16) 42px,
+          rgba(15, 23, 42, 0.16) 43px,
+          transparent 43px,
+          transparent 51px,
+          rgba(15, 23, 42, 0.16) 51px,
+          rgba(15, 23, 42, 0.16) 52px,
+          transparent 52px,
+          transparent 60px,
+          rgba(15, 23, 42, 0.16) 60px,
+          rgba(15, 23, 42, 0.16) 61px,
+          transparent 61px,
+          transparent 88px
+        )`,
+      };
+    } else if (template === 'planner') {
+      backgroundStyle = {
+        backgroundImage: `
+          linear-gradient(to right, rgba(59, 130, 246, 0.04) 0%, rgba(59, 130, 246, 0.04) 42%, rgba(59, 130, 246, 0.25) 42%, rgba(59, 130, 246, 0.25) 42.3%, transparent 42.3%),
+          repeating-linear-gradient(
+            transparent,
+            transparent 31px,
+            rgba(15, 23, 42, 0.09) 31px,
+            rgba(15, 23, 42, 0.09) 32px
+          )
+        `,
+      };
     }
 
     return (
@@ -116,7 +156,7 @@ export const PaperTemplatePattern: React.FC<PaperTemplatePatternProps> = React.m
     >
       <Svg width="100%" height="100%">
         <Defs>
-          {template === 'lined' && (
+          {(template === 'lined' || template === 'planner') && (
             <Pattern id="linedPattern" width="100%" height={String(gap)} patternUnits="userSpaceOnUse">
               <Line x1="0" y1={String(gap - 1)} x2="100%" y2={String(gap - 1)} stroke="rgba(15, 23, 42, 0.08)" strokeWidth="1" />
             </Pattern>
@@ -137,6 +177,15 @@ export const PaperTemplatePattern: React.FC<PaperTemplatePatternProps> = React.m
               <Circle cx="10" cy="10" r="1.2" fill="rgba(15, 23, 42, 0.16)" />
             </Pattern>
           )}
+          {template === 'music' && (
+            <Pattern id="musicPattern" width="100%" height="88" patternUnits="userSpaceOnUse">
+              <Line x1="0" y1="24" x2="100%" y2="24" stroke="rgba(15, 23, 42, 0.16)" strokeWidth="1" />
+              <Line x1="0" y1="33" x2="100%" y2="33" stroke="rgba(15, 23, 42, 0.16)" strokeWidth="1" />
+              <Line x1="0" y1="42" x2="100%" y2="42" stroke="rgba(15, 23, 42, 0.16)" strokeWidth="1" />
+              <Line x1="0" y1="51" x2="100%" y2="51" stroke="rgba(15, 23, 42, 0.16)" strokeWidth="1" />
+              <Line x1="0" y1="60" x2="100%" y2="60" stroke="rgba(15, 23, 42, 0.16)" strokeWidth="1" />
+            </Pattern>
+          )}
           {template === 'cornell' && (
             <Pattern id="cornellPattern" width="100%" height={String(gap)} patternUnits="userSpaceOnUse">
               <Line x1="0" y1={String(gap - 1)} x2="100%" y2={String(gap - 1)} stroke="rgba(15, 23, 42, 0.08)" strokeWidth="1" />
@@ -145,10 +194,17 @@ export const PaperTemplatePattern: React.FC<PaperTemplatePatternProps> = React.m
         </Defs>
 
         {template === 'lined' && <Rect width="100%" height="100%" fill="url(#linedPattern)" />}
+        {template === 'planner' && (
+          <>
+            <Rect width="100%" height="100%" fill="url(#linedPattern)" />
+            <Line x1="42%" y1="0" x2="42%" y2="100%" stroke="rgba(59, 130, 246, 0.25)" strokeWidth="1.5" />
+          </>
+        )}
         {(template === 'grid' || template === 'dark') && (
           <Rect width="100%" height="100%" fill="url(#gridPattern)" />
         )}
         {template === 'dot' && <Rect width="100%" height="100%" fill="url(#dotPattern)" />}
+        {template === 'music' && <Rect width="100%" height="100%" fill="url(#musicPattern)" />}
         {template === 'cornell' && (
           <>
             <Rect width="100%" height="100%" fill="url(#cornellPattern)" />

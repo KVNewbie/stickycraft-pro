@@ -15,6 +15,7 @@ import Svg, { Path as SvgPath, Line, Rect, Circle } from 'react-native-svg';
 import { NoteImage, PaperTemplate } from '../types/note';
 import { useNoteStore } from '../store/useNoteStore';
 import { triggerWritingScratch, stopWritingScratch } from '../utils/writingSound';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface DrawingPadModalProps {
   visible: boolean;
@@ -91,6 +92,8 @@ export const DrawingPadModal: React.FC<DrawingPadModalProps> = ({
   const writingSoundEnabledRef = useRef(writingSoundEnabled);
   writingSoundEnabledRef.current = writingSoundEnabled;
 
+  useWebEscapeKey(visible, onClose);
+
   // 웹 HTML5 캔버스 참조
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const isDrawingRef = useRef(false);
@@ -156,7 +159,12 @@ export const DrawingPadModal: React.FC<DrawingPadModalProps> = ({
       setTimeout(() => {
         redrawCanvasWithTemplate(drawingPaper);
       }, 100);
+    } else if (!visible) {
+      stopWritingScratch();
     }
+    return () => {
+      stopWritingScratch();
+    };
   }, [visible, drawingPaper]);
 
   // 모바일 터치 제스처 PanResponder
@@ -439,7 +447,7 @@ export const DrawingPadModal: React.FC<DrawingPadModalProps> = ({
       onRequestClose={onClose}
     >
       <View style={styles.overlay}>
-        <View style={styles.container}>
+        <View style={styles.container} accessibilityViewIsModal role="dialog" aria-modal={true}>
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.headerTitleWrap}>
@@ -453,7 +461,12 @@ export const DrawingPadModal: React.FC<DrawingPadModalProps> = ({
                 </Text>
               </View>
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="스케치 패드 닫기"
+            >
               <Ionicons name="close" size={22} color="#64748B" />
             </TouchableOpacity>
           </View>

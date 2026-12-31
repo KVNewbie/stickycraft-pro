@@ -3,13 +3,84 @@ import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
-import { Note, Board, WidgetConfig, FreeHandStroke } from '../types/note';
+import {
+  Note,
+  Board,
+  WidgetConfig,
+  FreeHandStroke,
+  LunarDisplayMode,
+  SmartBoardDefinition,
+  ReviewFlashcard,
+  CanvasNoteLink,
+  WorkspaceSessionState,
+  StudyPack,
+  OcrGlossaryEntry,
+  CanvasZone,
+  NOTE_SCHEMA_VERSION,
+} from '../types/note';
+import { PortablePdfBinaryEntry, base64ToUint8Array } from './pdfEngine';
 
 export const STORAGE_KEY_AUTOBACKUPS = '@stickycraft_autobackups_v1';
 export const STORAGE_KEY_AUTOBACKUP_ENABLED = '@stickycraft_autobackup_enabled_v1';
+export const STORAGE_KEY_EXTERNAL_BACKUP_META = '@stickycraft_last_external_backup_v1';
+
+export interface ExternalBackupMeta {
+  exportedAt: number;
+  mode: 'file' | 'text';
+  noteCount: number;
+  pdfBinaryCount?: number;
+  missingPdfCount?: number;
+  hasAssets?: boolean;
+}
+
+export async function recordExternalBackupMeta(
+  meta: Omit<ExternalBackupMeta, 'exportedAt'> & { exportedAt?: number }
+): Promise<ExternalBackupMeta> {
+  const entry: ExternalBackupMeta = {
+    exportedAt: typeof meta.exportedAt === 'number' ? meta.exportedAt : Date.now(),
+    mode: meta.mode,
+    noteCount: meta.noteCount,
+    pdfBinaryCount: meta.pdfBinaryCount,
+    missingPdfCount: meta.missingPdfCount,
+    hasAssets:
+      typeof meta.hasAssets === 'boolean'
+        ? meta.hasAssets
+        : (meta.missingPdfCount ?? 0) === 0,
+  };
+  try {
+    await AsyncStorage.setItem(STORAGE_KEY_EXTERNAL_BACKUP_META, JSON.stringify(entry));
+  } catch (e) {
+    console.warn('Failed to persist external backup metadata:', e);
+  }
+  return entry;
+}
+
+export async function getLatestLocalAutoBackupTimestamp(): Promise<number | null> {
+  const list = await getAutoBackupHistory();
+  return list[0]?.timestamp ?? null;
+}
+
+export async function getLastExternalBackupMeta(): Promise<ExternalBackupMeta | null> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEY_EXTERNAL_BACKUP_META);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.exportedAt === 'number' &&
+      (parsed.mode === 'file' || parsed.mode === 'text')
+    ) {
+      return parsed as ExternalBackupMeta;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export interface BackupPayload {
   version: string;
+  schemaVersion?: number;
   timestamp: number;
   noteCount: number;
   notes: Note[];
@@ -17,6 +88,15 @@ export interface BackupPayload {
   widgets?: WidgetConfig[];
   canvasBoardStrokes?: FreeHandStroke[];
   calendarStickers?: Record<string, { emoji: string; label?: string }>;
+  lunarDisplayMode?: LunarDisplayMode;
+  pdfBinaries?: Record<string, PortablePdfBinaryEntry>;
+  smartBoards?: SmartBoardDefinition[];
+  flashcards?: ReviewFlashcard[];
+  canvasNoteLinks?: CanvasNoteLink[];
+  workspaceSession?: WorkspaceSessionState | null;
+  studyPacks?: StudyPack[];
+  ocrGlossary?: OcrGlossaryEntry[];
+  canvasZones?: CanvasZone[];
 }
 
 export interface BackupSnapshotMeta {
@@ -26,71 +106,159 @@ export interface BackupSnapshotMeta {
   data: string; // JSON serialized BackupPayload
 }
 
-const MAX_SNAPSHOTS = 5;
-let backupDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+export type AutoBackupPayloadInput = Omit<BackupPayload, 'version' | 'timestamp' | 'noteCount'>;
+export type AutoBackupPayloadSource = AutoBackupPayloadInput | (() => AutoBackupPayloadInput);
 
 /**
- * 자동 백업 스냅샷 저장 (900ms 디바운스 + Quota 초과 안전 보호로 UI 버벅임 방지)
+ * 일반 백업 내보내기와 자동/안전 백업 모두 동일한 규칙으로 개별 메모 PIN 평문(lockPin)을 제거합니다.
  */
-export async function saveAutoBackupSnapshot(
-  payload: Omit<BackupPayload, 'version' | 'timestamp' | 'noteCount'>
+export function sanitizeNotesForBackup(notes: Note[]): Note[] {
+  if (!Array.isArray(notes)) return [];
+  return notes.map(({ lockPin, ...rest }) => rest as Note);
+}
+
+const MAX_SNAPSHOTS = 5;
+let backupDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDebouncedPayload: AutoBackupPayloadSource | null = null;
+let snapshotWriteQueue: Promise<void> = Promise.resolve();
+let lastSnapshotTs = 0;
+
+async function writeSnapshotNow(
+  payloadOrFactory: AutoBackupPayloadSource,
+  forceEvenIfDisabled = false
 ): Promise<void> {
-  if (backupDebounceTimer) {
-    clearTimeout(backupDebounceTimer);
-  }
-  backupDebounceTimer = setTimeout(async () => {
-    backupDebounceTimer = null;
-    try {
-      const isEnabled = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUP_ENABLED);
-      if (isEnabled === 'false') return;
-
-      const fullPayload: BackupPayload = {
-        version: '1.0.0',
-        timestamp: Date.now(),
-        noteCount: payload.notes.length,
-        ...payload,
-      };
-
-      const d = new Date(fullPayload.timestamp);
-      const dateStr = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
-
-      const newSnapshot: BackupSnapshotMeta = {
-        timestamp: fullPayload.timestamp,
-        dateStr,
-        noteCount: fullPayload.noteCount,
-        data: JSON.stringify(fullPayload),
-      };
-
-      const existingJson = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUPS);
-      let list: BackupSnapshotMeta[] = existingJson ? JSON.parse(existingJson) : [];
-
-      // 최신 순으로 추가하고 최대 5개 유지
-      list = [newSnapshot, ...list.slice(0, MAX_SNAPSHOTS - 1)];
-
+  snapshotWriteQueue = snapshotWriteQueue
+    .catch(() => {})
+    .then(async () => {
       try {
-        await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list));
-      } catch {
-        // 브라우저 localStorage 용량 한계 시 최근 2개/1개만 유지해 안전하게 저장
-        try {
-          await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 2)));
-        } catch {
-          await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 1)));
+        if (!forceEvenIfDisabled) {
+          const isEnabled = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUP_ENABLED);
+          if (isEnabled === 'false') return;
         }
+
+        const payload =
+          typeof payloadOrFactory === 'function' ? payloadOrFactory() : payloadOrFactory;
+
+        const nowTs = Math.max(Date.now(), lastSnapshotTs + 1);
+        lastSnapshotTs = nowTs;
+
+        const sanitizedNotes = sanitizeNotesForBackup(payload.notes);
+        const fullPayload: BackupPayload = {
+          version: '2.0.0',
+          schemaVersion: payload.schemaVersion ?? NOTE_SCHEMA_VERSION,
+          timestamp: nowTs,
+          noteCount: sanitizedNotes.length,
+          ...payload,
+          notes: sanitizedNotes,
+        };
+
+        const d = new Date(fullPayload.timestamp);
+        const dateStr = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+
+        const newSnapshot: BackupSnapshotMeta = {
+          timestamp: fullPayload.timestamp,
+          dateStr,
+          noteCount: fullPayload.noteCount,
+          data: JSON.stringify(fullPayload),
+        };
+
+        const existingJson = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUPS);
+        let list: BackupSnapshotMeta[] = [];
+        if (existingJson) {
+          try {
+            const parsed = JSON.parse(existingJson);
+            if (Array.isArray(parsed)) {
+              list = parsed;
+            }
+          } catch {
+            // 손상된 스냅샷 기록은 빈 배열로 안전 복구
+            list = [];
+          }
+        }
+
+        // 최신 순으로 추가하고 최대 5개 유지
+        list = [newSnapshot, ...list.slice(0, MAX_SNAPSHOTS - 1)];
+
+        try {
+          await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list));
+        } catch {
+          try {
+            await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 2)));
+          } catch {
+            await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 1)));
+          }
+        }
+      } catch (e) {
+        if (forceEvenIfDisabled) throw e;
+        console.warn('Auto backup snapshot error:', e);
       }
-    } catch (e) {
-      console.warn('Auto backup snapshot error:', e);
-    }
-  }, 900);
+    });
+  return snapshotWriteQueue;
 }
 
 /**
- * 자동 백업 히스토리 목록 불러오기
+ * 대기 중인 디바운스 자동 백업이 있다면 즉시 디스크 큐에 기록합니다.
+ */
+export async function flushPendingAutoBackup(): Promise<void> {
+  if (backupDebounceTimer) {
+    clearTimeout(backupDebounceTimer);
+    backupDebounceTimer = null;
+  }
+  if (pendingDebouncedPayload) {
+    const toFlush = pendingDebouncedPayload;
+    pendingDebouncedPayload = null;
+    await writeSnapshotNow(toFlush, false);
+  }
+  await snapshotWriteQueue.catch(() => {});
+}
+
+/**
+ * 즉시 안전 백업 스냅샷 저장 (복원 직전 안전 보관 및 테스트용 직렬화 저장)
+ */
+export async function saveAutoBackupSnapshotNow(
+  payloadOrFactory: AutoBackupPayloadSource,
+  forceEvenIfDisabled = false
+): Promise<void> {
+  if (backupDebounceTimer) {
+    clearTimeout(backupDebounceTimer);
+    backupDebounceTimer = null;
+  }
+  pendingDebouncedPayload = null;
+  return writeSnapshotNow(payloadOrFactory, forceEvenIfDisabled);
+}
+
+/**
+ * 자동 백업 스냅샷 저장 (900ms 디바운스 + 지연 평가 + 직렬화 큐 + 조회 시 즉시 flush 보장)
+ */
+export async function saveAutoBackupSnapshot(
+  payloadOrFactory: AutoBackupPayloadSource
+): Promise<void> {
+  pendingDebouncedPayload = payloadOrFactory;
+  if (backupDebounceTimer) {
+    clearTimeout(backupDebounceTimer);
+  }
+  backupDebounceTimer = setTimeout(() => {
+    backupDebounceTimer = null;
+    const target = pendingDebouncedPayload;
+    pendingDebouncedPayload = null;
+    if (target) {
+      void writeSnapshotNow(target, false);
+    }
+  }, 900);
+  (backupDebounceTimer as any)?.unref?.();
+}
+
+/**
+ * 자동 백업 히스토리 목록 불러오기 (대기 중인 최신 스냅샷을 먼저 반영)
  */
 export async function getAutoBackupHistory(): Promise<BackupSnapshotMeta[]> {
+  await flushPendingAutoBackup();
   try {
     const json = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUPS);
-    return json ? JSON.parse(json) : [];
-  } catch (e) {
+    if (!json) return [];
+    const parsed = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
     return [];
   }
 }
@@ -181,6 +349,59 @@ export async function pickAndReadBackupFile(): Promise<string | null> {
       return null;
     } catch (e) {
       console.error('Document picker error:', e);
+      return null;
+    }
+  }
+}
+
+/**
+ * 누락된 원본 PDF 파일(바이너리)을 사용자 기기에서 선택해 Uint8Array로 읽어옵니다.
+ */
+export async function pickPdfBinaryFile(): Promise<{ bytes: Uint8Array; name: string } | null> {
+  if (Platform.OS === 'web') {
+    return new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.pdf,application/pdf';
+      input.onchange = (e: any) => {
+        const file = e.target?.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          const buf = event.target?.result;
+          if (buf instanceof ArrayBuffer) {
+            resolve({ bytes: new Uint8Array(buf), name: file.name || 'document.pdf' });
+          } else {
+            resolve(null);
+          }
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsArrayBuffer(file);
+      };
+      input.click();
+    });
+  } else {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: ['application/pdf'],
+        copyToCacheDirectory: true,
+      });
+      if (!result.canceled && result.assets && result.assets.length > 0) {
+        const asset = result.assets[0];
+        const b64 = await FileSystem.readAsStringAsync(asset.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        const bytes = base64ToUint8Array(b64);
+        if (bytes.byteLength > 0) {
+          return { bytes, name: asset.name || 'document.pdf' };
+        }
+      }
+      return null;
+    } catch (e) {
+      console.error('PDF picker error:', e);
       return null;
     }
   }

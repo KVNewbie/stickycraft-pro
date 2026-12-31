@@ -7,22 +7,39 @@ import {
   TouchableOpacity,
   ScrollView,
   Platform,
-  Alert,
+  useWindowDimensions,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useNoteStore } from '../store/useNoteStore';
 import { NOTE_COLORS } from '../constants/colors';
 import { WidgetSize } from '../types/note';
+import { getEffectiveLockState } from '../utils/pdfSourceLink';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = (hex || '#FEF9C3').replace('#', '').trim();
+  const clampedAlpha = Math.max(0, Math.min(1, alpha));
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!isNaN(r) && !isNaN(g) && !isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${clampedAlpha})`;
+    }
+  }
+  return hex;
+}
 
 const WIDGET_SIZES: { id: WidgetSize; label: string; desc: string; icon: keyof typeof Ionicons.glyphMap }[] = [
-  { id: '1x1', label: '1x1 미니 타일', desc: '바탕화면 심플 바로가기 아이콘', icon: 'square-outline' },
+  { id: '1x1', label: '1x1 미니 타일', desc: '제목만 작게 표시', icon: 'square-outline' },
   { id: '2x2', label: '2x2 스티커 메모', desc: '가장 인기 있는 정사각 포스트잇', icon: 'grid-outline' },
-  { id: '4x2', label: '4x2 할일 체크리스트', desc: '홈 화면에서 바로 체크하는 와이드 뷰', icon: 'list-outline' },
+  { id: '4x2', label: '4x2 할일 체크리스트', desc: '할 일 목록을 넓게 표시', icon: 'list-outline' },
   { id: '4x4', label: '4x4 종합 캔버스', desc: '사진과 본문이 모두 보이는 풀 위젯', icon: 'newspaper-outline' },
 ];
 
 export const WidgetStudioModal: React.FC = () => {
   const {
+    notes,
     isWidgetModalOpen,
     widgetTargetNote,
     closeWidgetModal,
@@ -32,30 +49,30 @@ export const WidgetStudioModal: React.FC = () => {
     updateWidget,
     toggleChecklistItem,
   } = useNoteStore();
+  const { height: windowHeight } = useWindowDimensions();
 
   const [selectedSize, setSelectedSize] = useState<WidgetSize>('2x2');
   const [selectedOpacity, setSelectedOpacity] = useState<number>(0.95);
   const [showDeco, setShowDeco] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<'create' | 'manage'>('create');
 
+  useWebEscapeKey(Boolean(isWidgetModalOpen && widgetTargetNote), closeWidgetModal);
+
   if (!isWidgetModalOpen || !widgetTargetNote) {
     return null;
   }
 
-  const noteColor = NOTE_COLORS[widgetTargetNote.color] || NOTE_COLORS.yellow;
-  const noteWidgets = widgets.filter((w) => w.noteId === widgetTargetNote.id);
+  const targetNote = notes.find((n) => n.id === widgetTargetNote.id) || widgetTargetNote;
+  const { isProtected: isEffectiveLocked } = getEffectiveLockState(notes, targetNote);
+  const noteColor = NOTE_COLORS[targetNote.color] || NOTE_COLORS.yellow;
+  const noteWidgets = widgets.filter((w) => w.noteId === targetNote.id);
+  const modalCardHeight = Math.min(760, Math.max(420, Math.round(windowHeight * 0.88)));
+  const supportsHomeScreenWidgets =
+    (Platform.OS === 'android' || Platform.OS === 'ios') &&
+    Boolean((globalThis as any).__STICKYCRAFT_NATIVE_WIDGET_ENABLED__);
 
   const handleCreateWidget = () => {
-    addWidget(widgetTargetNote.id, selectedSize, selectedOpacity, showDeco);
-    if (Platform.OS === 'web') {
-      alert(`[ColorNote 위젯 생성 완료]\n${widgetTargetNote.title || '메모'} (${selectedSize}) 위젯이 성공적으로 생성되었습니다!`);
-    } else {
-      Alert.alert(
-        '위젯 생성 완료',
-        `'${widgetTargetNote.title || '메모'}' (${selectedSize}) 위젯이 생성되었습니다. 모바일 홈 화면 위젯 목록에서도 바로 선택하실 수 있습니다.`,
-        [{ text: '확인' }]
-      );
-    }
+    addWidget(targetNote.id, selectedSize, selectedOpacity, showDeco);
     setActiveTab('manage');
   };
 
@@ -67,23 +84,32 @@ export const WidgetStudioModal: React.FC = () => {
       onRequestClose={closeWidgetModal}
     >
       <View style={styles.overlay}>
-        <View style={styles.container}>
+        <View style={[styles.container, { height: modalCardHeight }]} accessibilityViewIsModal role="dialog" aria-modal={true}>
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.headerLeft}>
               <View style={[styles.colorDot, { backgroundColor: noteColor.shadow }]} />
               <Text style={styles.title} numberOfLines={1}>
-                ColorNote 스타일 위젯 스튜디오
+                위젯 미리보기
               </Text>
+              <View style={styles.previewBadge}>
+                <Text style={styles.previewBadgeText}>미리보기 전용</Text>
+              </View>
             </View>
-            <TouchableOpacity onPress={closeWidgetModal} style={styles.closeBtn} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+            <TouchableOpacity
+              onPress={closeWidgetModal}
+              style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="위젯 미리보기 닫기"
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
               <Ionicons name="close" size={24} color="#4A5568" />
             </TouchableOpacity>
           </View>
 
           {/* Subtitle */}
           <Text style={styles.subtitle}>
-            스마트폰 홈 화면에 노트를 띄워 두고 즉시 확인하고 체크할 수 있습니다.
+            위젯 미리보기 화면입니다. 크기·투명도를 확인하고 구성을 앱에 저장하세요.
           </Text>
 
           {/* Mode Switcher Tabs */}
@@ -98,7 +124,7 @@ export const WidgetStudioModal: React.FC = () => {
                 color={activeTab === 'create' ? '#2563EB' : '#718096'}
               />
               <Text style={[styles.tabText, activeTab === 'create' && styles.tabTextActive]}>
-                위젯 디자인 & 추가
+                위젯 미리보기
               </Text>
             </TouchableOpacity>
 
@@ -112,7 +138,7 @@ export const WidgetStudioModal: React.FC = () => {
                 color={activeTab === 'manage' ? '#2563EB' : '#718096'}
               />
               <Text style={[styles.tabText, activeTab === 'manage' && styles.tabTextActive]}>
-                생성된 위젯 관리 ({noteWidgets.length})
+                저장한 위젯 구성 ({noteWidgets.length})
               </Text>
             </TouchableOpacity>
           </View>
@@ -162,7 +188,7 @@ export const WidgetStudioModal: React.FC = () => {
                       {Math.round(selectedOpacity * 100)}%
                     </Text>
                   </View>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.opacityBtnGroup}>
+                  <View style={[styles.opacityBtnGroup, { flexWrap: 'wrap' }]}>
                     {[
                       { val: 1.0, label: '100% (불투명)' },
                       { val: 0.9, label: '90%' },
@@ -191,7 +217,7 @@ export const WidgetStudioModal: React.FC = () => {
                         </Text>
                       </TouchableOpacity>
                     ))}
-                  </ScrollView>
+                  </View>
                 </View>
 
                 <View style={styles.optionRow}>
@@ -212,7 +238,7 @@ export const WidgetStudioModal: React.FC = () => {
                 </View>
 
                 {/* 3. Live Phone Mockup Preview */}
-                <Text style={styles.sectionHeading}>3. 실시간 홈 화면 미리보기</Text>
+                <Text style={styles.sectionHeading}>3. 위젯 미리보기</Text>
                 <View style={styles.phoneMockup}>
                   {/* Phone Status Bar */}
                   <View style={styles.mockupStatusBar}>
@@ -234,8 +260,7 @@ export const WidgetStudioModal: React.FC = () => {
                         selectedSize === '4x2' && styles.widget4x2,
                         selectedSize === '4x4' && styles.widget4x4,
                         {
-                          backgroundColor: noteColor.bg,
-                          opacity: selectedOpacity,
+                          backgroundColor: hexToRgba(noteColor.bg, selectedOpacity),
                           borderColor: noteColor.cardBorder,
                         },
                       ]}
@@ -243,7 +268,7 @@ export const WidgetStudioModal: React.FC = () => {
                       {/* Top Deco */}
                       {showDeco && (
                         <View style={styles.widgetDecoWrap}>
-                          {widgetTargetNote.decoStyle === 'pin' ? (
+                          {targetNote.decoStyle === 'pin' ? (
                             <View style={styles.widgetPin}>
                               <View style={styles.widgetPinHead} />
                             </View>
@@ -258,10 +283,13 @@ export const WidgetStudioModal: React.FC = () => {
                         <View style={styles.preview1x1Content}>
                           <Ionicons name="document-text" size={24} color={noteColor.shadow} />
                           <Text
-                            style={[styles.previewTitle, { color: noteColor.text }]}
+                            style={[
+                              styles.previewTitle,
+                              { color: selectedOpacity < 0.25 ? '#F8FAFC' : noteColor.text },
+                            ]}
                             numberOfLines={1}
                           >
-                            {widgetTargetNote.title || '메모'}
+                            {isEffectiveLocked ? '잠긴 메모' : targetNote.title || '메모'}
                           </Text>
                         </View>
                       )}
@@ -270,16 +298,29 @@ export const WidgetStudioModal: React.FC = () => {
                       {selectedSize === '2x2' && (
                         <View style={styles.preview2x2Content}>
                           <Text
-                            style={[styles.previewTitle, { color: noteColor.text }]}
+                            style={[
+                              styles.previewTitle,
+                              { color: selectedOpacity < 0.25 ? '#F8FAFC' : noteColor.text },
+                            ]}
                             numberOfLines={1}
                           >
-                            {widgetTargetNote.title || '메모'}
+                            {isEffectiveLocked ? '잠긴 메모' : targetNote.title || '메모'}
                           </Text>
                           <Text
-                            style={[styles.previewBody, { color: noteColor.text }]}
+                            style={[
+                              styles.previewBody,
+                              { color: selectedOpacity < 0.25 ? '#E2E8F0' : noteColor.text },
+                            ]}
                             numberOfLines={4}
                           >
-                            {widgetTargetNote.content || '내용 없음'}
+                            {isEffectiveLocked
+                              ? 'PIN을 입력해야 본문을 확인할 수 있습니다.'
+                              : targetNote.checklist?.length
+                              ? targetNote.checklist
+                                  .slice(0, 3)
+                                  .map((item) => `${item.completed ? '✓' : '□'} ${item.text}`)
+                                  .join('\n')
+                              : targetNote.content || '내용 없음'}
                           </Text>
                         </View>
                       )}
@@ -289,15 +330,22 @@ export const WidgetStudioModal: React.FC = () => {
                         <View style={styles.preview4x2Content}>
                           <View style={styles.previewHeaderRow}>
                             <Text
-                              style={[styles.previewTitle, { color: noteColor.text }]}
+                              style={[
+                                styles.previewTitle,
+                                { color: selectedOpacity < 0.25 ? '#F8FAFC' : noteColor.text },
+                              ]}
                               numberOfLines={1}
                             >
-                              {widgetTargetNote.title || '할 일 체크리스트'}
+                              {isEffectiveLocked
+                                ? '잠긴 메모'
+                                : targetNote.title || '할 일 체크리스트'}
                             </Text>
                             <Ionicons name="flash" size={14} color={noteColor.shadow} />
                           </View>
-                          {widgetTargetNote.checklist && widgetTargetNote.checklist.length > 0 ? (
-                            widgetTargetNote.checklist.slice(0, 3).map((item) => (
+                          {!isEffectiveLocked &&
+                          targetNote.checklist &&
+                          targetNote.checklist.length > 0 ? (
+                            targetNote.checklist.slice(0, 3).map((item) => (
                               <View key={item.id} style={styles.mockCheckRow}>
                                 <Ionicons
                                   name={item.completed ? 'checkmark-circle' : 'ellipse-outline'}
@@ -307,7 +355,7 @@ export const WidgetStudioModal: React.FC = () => {
                                 <Text
                                   style={[
                                     styles.mockCheckText,
-                                    { color: noteColor.text },
+                                    { color: selectedOpacity < 0.25 ? '#E2E8F0' : noteColor.text },
                                     item.completed && styles.mockCheckCompleted,
                                   ]}
                                   numberOfLines={1}
@@ -318,10 +366,15 @@ export const WidgetStudioModal: React.FC = () => {
                             ))
                           ) : (
                             <Text
-                              style={[styles.previewBody, { color: noteColor.text }]}
+                              style={[
+                                styles.previewBody,
+                                { color: selectedOpacity < 0.25 ? '#E2E8F0' : noteColor.text },
+                              ]}
                               numberOfLines={3}
                             >
-                              {widgetTargetNote.content || '본문 내용이 표시됩니다.'}
+                              {isEffectiveLocked
+                                ? 'PIN을 입력해야 본문을 확인할 수 있습니다.'
+                                : targetNote.content || '본문 내용이 표시됩니다.'}
                             </Text>
                           )}
                         </View>
@@ -331,33 +384,74 @@ export const WidgetStudioModal: React.FC = () => {
                       {selectedSize === '4x4' && (
                         <View style={styles.preview4x4Content}>
                           <Text
-                            style={[styles.previewTitleLarge, { color: noteColor.text }]}
+                            style={[
+                              styles.previewTitleLarge,
+                              { color: selectedOpacity < 0.25 ? '#F8FAFC' : noteColor.text },
+                            ]}
                             numberOfLines={1}
                           >
-                            {widgetTargetNote.title || '메모'}
+                            {isEffectiveLocked ? '잠긴 메모' : targetNote.title || '메모'}
                           </Text>
                           <Text
-                            style={[styles.previewBody, { color: noteColor.text }]}
+                            style={[
+                              styles.previewBody,
+                              { color: selectedOpacity < 0.25 ? '#E2E8F0' : noteColor.text },
+                            ]}
                             numberOfLines={6}
                           >
-                            {widgetTargetNote.content || '내용 없음'}
+                            {isEffectiveLocked
+                              ? 'PIN을 입력해야 본문을 확인할 수 있습니다.'
+                              : targetNote.checklist?.length
+                              ? targetNote.checklist
+                                  .slice(0, 5)
+                                  .map((item) => `${item.completed ? '✓' : '□'} ${item.text}`)
+                                  .join('\n')
+                              : targetNote.content || '내용 없음'}
                           </Text>
-                          {widgetTargetNote.images && widgetTargetNote.images.length > 0 && (
-                            <View style={styles.mockImgBadge}>
-                              <Ionicons name="image" size={12} color="#FFF" />
-                              <Text style={styles.mockImgBadgeText}>
-                                사진 {widgetTargetNote.images.length}장 포함
-                              </Text>
-                            </View>
-                          )}
+                          {!isEffectiveLocked &&
+                            targetNote.images &&
+                            targetNote.images.length > 0 && (
+                              <View style={styles.mockImgBadge}>
+                                <Ionicons name="image" size={12} color="#FFF" />
+                                <Text style={styles.mockImgBadgeText}>
+                                  사진 {targetNote.images.length}장 포함
+                                </Text>
+                              </View>
+                            )}
                         </View>
                       )}
                     </View>
                   </View>
 
-                  <Text style={styles.mockupGuideText}>
-                    💡 실제 홈 화면에서는 터치 시 즉시 해당 메모가 열리며 편집할 수 있습니다.
-                  </Text>
+                  {supportsHomeScreenWidgets ? (
+                    <View style={styles.osSupportCard}>
+                      <Text style={styles.osSupportTitle}>
+                        📱 {Platform.OS === 'android' ? 'Android' : 'iOS'} 홈 화면 추가 경로
+                      </Text>
+                      <Text style={styles.osSupportText}>
+                        {Platform.OS === 'android'
+                          ? '홈 화면 빈 공간 길게 누르기 → [위젯] → StickyCraft Pro 선택 후 위젯을 배치하세요. (현재 스튜디오에서는 위젯 미리보기 구성을 먼저 저장합니다.)'
+                          : '홈 화면 편집 모드 진입 → 좌측 상단 [+] 버튼 → StickyCraft Pro 선택 후 위젯을 추가하세요. (현재 스튜디오에서는 위젯 미리보기 구성을 먼저 저장합니다.)'}
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={styles.osFallbackCard}>
+                      <Text style={styles.osFallbackTitle}>
+                        ℹ️ 위젯 미리보기 전용 (
+                        {Platform.OS === 'web'
+                          ? '웹 브라우저'
+                          : Platform.OS === 'android'
+                          ? 'Android 앱'
+                          : Platform.OS === 'ios'
+                          ? 'iOS 앱'
+                          : Platform.OS}
+                        )
+                      </Text>
+                      <Text style={styles.osFallbackText}>
+                        이 앱 빌드에는 OS 홈 화면 위젯 확장(Android AppWidget / iOS WidgetKit)이 포함되어 있지 않아 기기 홈 화면 위젯 추가를 지원하지 않습니다. 이 화면에서는 위젯 미리보기 확인과 앱 내 구성 저장만 사용할 수 있습니다.
+                      </Text>
+                    </View>
+                  )}
                 </View>
 
                 {/* Add Button */}
@@ -368,7 +462,7 @@ export const WidgetStudioModal: React.FC = () => {
                 >
                   <Ionicons name="add" size={20} color="#FFF" />
                   <Text style={styles.addWidgetBtnText}>
-                    이 스타일로 위젯 생성하기 ({selectedSize})
+                    위젯 미리보기 저장 ({selectedSize})
                   </Text>
                 </TouchableOpacity>
               </>
@@ -378,21 +472,21 @@ export const WidgetStudioModal: React.FC = () => {
                 {noteWidgets.length === 0 ? (
                   <View style={styles.emptyWrap}>
                     <Ionicons name="apps-outline" size={48} color="#CBD5E1" />
-                    <Text style={styles.emptyTitle}>생성된 위젯이 없습니다.</Text>
+                    <Text style={styles.emptyTitle}>저장된 위젯 미리보기가 없습니다.</Text>
                     <Text style={styles.emptyDesc}>
-                      '위젯 디자인 & 추가' 탭에서 원하는 크기의 위젯을 생성해보세요.
+                      '위젯 미리보기' 탭에서 원하는 크기의 구성을 저장해보세요.
                     </Text>
                     <TouchableOpacity
                       style={styles.switchTabBtn}
                       onPress={() => setActiveTab('create')}
                     >
-                      <Text style={styles.switchTabBtnText}>새 위젯 만들기</Text>
+                      <Text style={styles.switchTabBtnText}>위젯 미리보기 만들기</Text>
                     </TouchableOpacity>
                   </View>
                 ) : (
                   <>
                     <Text style={styles.sectionHeading}>
-                      현재 등록된 ColorNote 위젯 ({noteWidgets.length}개)
+                      현재 등록된 ColorNote 위젯 미리보기 ({noteWidgets.length}개)
                     </Text>
                     {noteWidgets.map((w, idx) => (
                       <View key={w.id} style={styles.widgetItemCard}>
@@ -443,35 +537,56 @@ export const WidgetStudioModal: React.FC = () => {
                           </ScrollView>
                         </View>
 
-                        {/* Interactive Checklist if available */}
-                        {widgetTargetNote.checklist && widgetTargetNote.checklist.length > 0 && (
-                          <View style={styles.widgetChecklistWrap}>
-                            <Text style={styles.checklistTitle}>
-                              위젯 즉시 체크 인터랙션:
-                            </Text>
-                            {widgetTargetNote.checklist.map((item) => (
-                              <TouchableOpacity
-                                key={item.id}
-                                style={styles.widgetInteractiveCheckRow}
-                                onPress={() => toggleChecklistItem(widgetTargetNote.id, item.id)}
-                              >
-                                <Ionicons
-                                  name={item.completed ? 'checkbox' : 'square-outline'}
-                                  size={18}
-                                  color={item.completed ? '#10B981' : '#64748B'}
-                                />
-                                <Text
-                                  style={[
-                                    styles.widgetInteractiveText,
-                                    item.completed && styles.mockCheckCompleted,
-                                  ]}
+                        {/* Saved Widget Body Preview */}
+                        <View
+                          style={[
+                            styles.savedWidgetBodyBox,
+                            {
+                              backgroundColor: hexToRgba(noteColor.bg, w.opacity ?? 0.95),
+                              borderColor: noteColor.cardBorder,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.previewTitle, { color: noteColor.text }]} numberOfLines={1}>
+                            {isEffectiveLocked ? '잠긴 메모' : targetNote.title || '메모'}
+                          </Text>
+                          {!isEffectiveLocked &&
+                          targetNote.checklist &&
+                          targetNote.checklist.length > 0 ? (
+                            <View style={{ marginTop: 2 }}>
+                              {targetNote.checklist.map((item) => (
+                                <TouchableOpacity
+                                  key={item.id}
+                                  style={styles.widgetInteractiveCheckRow}
+                                  onPress={() => toggleChecklistItem(targetNote.id, item.id)}
                                 >
-                                  {item.text}
-                                </Text>
-                              </TouchableOpacity>
-                            ))}
-                          </View>
-                        )}
+                                  <Ionicons
+                                    name={item.completed ? 'checkbox' : 'square-outline'}
+                                    size={18}
+                                    color={item.completed ? '#10B981' : '#64748B'}
+                                  />
+                                  <Text
+                                    style={[
+                                      styles.widgetInteractiveText,
+                                      item.completed && styles.mockCheckCompleted,
+                                    ]}
+                                  >
+                                    {item.text}
+                                  </Text>
+                                </TouchableOpacity>
+                              ))}
+                            </View>
+                          ) : (
+                            <Text
+                              style={[styles.previewBody, { color: noteColor.text }]}
+                              numberOfLines={w.size === '4x4' ? 5 : 3}
+                            >
+                              {isEffectiveLocked
+                                ? 'PIN을 입력해야 본문을 확인할 수 있습니다.'
+                                : targetNote.content || '내용 없음'}
+                            </Text>
+                          )}
+                        </View>
                       </View>
                     ))}
                   </>
@@ -964,6 +1079,12 @@ const styles = StyleSheet.create({
     color: '#EF4444',
     fontWeight: '600',
   },
+  savedWidgetBodyBox: {
+    marginTop: 10,
+    padding: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
   widgetChecklistWrap: {
     marginTop: 10,
     paddingTop: 10,
@@ -1033,5 +1154,59 @@ const styles = StyleSheet.create({
   manageOpTextActive: {
     color: '#2563EB',
     fontWeight: '700',
+  },
+  previewBadge: {
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    marginLeft: 8,
+  },
+  previewBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: '#1D4ED8',
+  },
+  osSupportCard: {
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 10,
+    width: '100%',
+    gap: 4,
+  },
+  osSupportTitle: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: '#065F46',
+  },
+  osSupportText: {
+    fontSize: 11,
+    lineHeight: 16,
+    color: '#047857',
+  },
+  osFallbackCard: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 10,
+    width: '100%',
+    gap: 4,
+  },
+  osFallbackTitle: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  osFallbackText: {
+    fontSize: 11,
+    lineHeight: 16,
+    color: '#B45309',
   },
 });

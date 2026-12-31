@@ -2,15 +2,34 @@ import { Platform } from 'react-native';
 import {
   FreeHandStroke,
   FreeTextBox,
+  NoteImage,
   PaperTemplate,
   PdfHeaderFooterConfig,
   PdfPageData,
+  PdfPageMarginConfig,
+  PageOverlayItem,
   PdfRedactionRect,
   PdfStampItem,
+  PdfTextHighlightRect,
   PdfTextSpan,
   PdfWatermarkConfig,
 } from '../types/note';
 import { renderCompositePageToCanvas } from './pdfEngine';
+
+function rotateBlockCanvas(srcCanvas: HTMLCanvasElement, rotationDeg: number): HTMLCanvasElement {
+  const rot = (((Math.round(rotationDeg) % 360) + 360) % 360);
+  if (rot === 0) return srcCanvas;
+  const swap = rot === 90 || rot === 270;
+  const out = document.createElement('canvas');
+  out.width = swap ? srcCanvas.height : srcCanvas.width;
+  out.height = swap ? srcCanvas.width : srcCanvas.height;
+  const ctx = out.getContext('2d');
+  if (!ctx) return srcCanvas;
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  ctx.drawImage(srcCanvas, -srcCanvas.width / 2, -srcCanvas.height / 2);
+  return out;
+}
 
 export interface BlockRect {
   x: number;
@@ -121,8 +140,24 @@ function extractFrom2dTextSpans(
     const hitsX = (centerX >= cropX && centerX <= cropRight) || hOverlap >= Math.min(10, pw * 0.35);
     const hitsY = (centerY >= cropY && centerY <= cropBottom) || vOverlap >= Math.min(6, ph * 0.35);
 
-    if (hitsX && hitsY && !bandHitsRedaction(redactions, py, pBottom, px, pRight)) {
+    if (!hitsX || !hitsY) continue;
+
+    if (!bandHitsRedaction(redactions, py, pBottom, px, pRight)) {
       matched.push({ ...sp, px, py, pw, ph });
+    } else if (sp.text.trim().includes(' ')) {
+      const sliced = extractHorizontalSliceFromLine(
+        sp.text,
+        px,
+        pw,
+        py,
+        pBottom,
+        cropX,
+        cropRight,
+        redactions
+      );
+      if (sliced) {
+        matched.push({ ...sp, text: sliced, px, py, pw, ph });
+      }
     }
   }
 
@@ -196,14 +231,22 @@ function extractHorizontalSliceFromLine(
     return selectedCols.join(' ').trim();
   }
 
-  // 2. 전체 폭의 75% 이상을 감싸는 드래그라면 줄 전체 반환
+  // 2. 전체 폭의 75% 이상을 감싸는 드래그라면 먹칠되지 않은 단어들을 모두 보존하여 반환
+  // (pdfcraft-main #2662: 한 줄의 일부 단어만 먹칠된 경우 나머지 비먹칠 단어는 정상 발췌)
   const coversMostWidth =
     cropX <= lineLeft + lineMaxW * 0.16 && cropRight >= lineLeft + lineMaxW * 0.84;
   if (coversMostWidth) {
-    if (bandHitsRedaction(redactions, lineTop, lineBot, Math.max(lineLeft, cropX), Math.min(lineRight, cropRight))) {
-      return '';
+    if (
+      !bandHitsRedaction(
+        redactions,
+        lineTop,
+        lineBot,
+        Math.max(lineLeft, cropX),
+        Math.min(lineRight, cropRight)
+      )
+    ) {
+      return trimmed;
     }
-    return trimmed;
   }
 
   // 3. 줄의 일부 가로 영역(예: 좌측 절반 또는 우측 절반)만 선택한 경우 단어별 X 좌표 비율로 필터링
@@ -256,6 +299,7 @@ export function captureDocumentBlockSnapshot(params: {
   textBoxes: FreeTextBox[];
   redactions?: PdfRedactionRect[];
   hasRenderedImage?: boolean;
+  rotationDeg?: number;
 }): CapturedBlockResult {
   const {
     cropRect,
@@ -625,12 +669,17 @@ export function captureDocumentBlockSnapshot(params: {
           ctx.restore();
         }
 
-        // 미세 외곽선으로 캡처 카드 느낌 부여
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(cropX + 0.5, cropY + 0.5, cropW - 1, cropH - 1);
+        // 미세 외곽선으로 캡처 카드 느낌 부여 (페이지 회전 반영)
+        const rot = (((Math.round(params.rotationDeg || 0) % 360) + 360) % 360);
+        const finalCanvas = rot ? rotateBlockCanvas(canvas, rot) : canvas;
+        const fctx = finalCanvas.getContext('2d');
+        if (fctx) {
+          fctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+          fctx.lineWidth = 1;
+          fctx.strokeRect(0.5, 0.5, finalCanvas.width - 1, finalCanvas.height - 1);
+        }
 
-        imageDataUrl = canvas.toDataURL('image/png');
+        imageDataUrl = finalCanvas.toDataURL('image/png');
       }
     } catch (err) {
       console.warn('PDF block canvas capture fallback:', err);
@@ -663,12 +712,14 @@ export function captureDocumentBlockSnapshot(params: {
   const combinedText = [...extractedLines, ...matchedTextBoxLines].join('\n').trim();
   const safeW = Math.max(1, pageWidth);
   const safeH = Math.max(1, pageHeight);
+  const normRot = (((Math.round(params.rotationDeg || 0) % 360) + 360) % 360);
+  const swapDims = normRot === 90 || normRot === 270;
 
   return {
     imageDataUrl,
     extractedText: combinedText,
-    width: cropW,
-    height: cropH,
+    width: swapDims ? cropH : cropW,
+    height: swapDims ? cropW : cropH,
     pageNumber: pdfPage?.pageNumber || 1,
     docName: pdfPage?.docName || '문서',
     sourcePageId: params.pdfPageData?.id || pdfPage?.id,
@@ -691,6 +742,9 @@ export async function captureDocumentBlockSnapshotAsync(params: {
   cropRect: BlockRect;
   pageWidth: number;
   pageHeight: number;
+  basePageWidth?: number;
+  basePageHeight?: number;
+  marginConfig?: PdfPageMarginConfig | null;
   isPdfMode: boolean;
   isNightMode: boolean;
   paperTemplate: PaperTemplate;
@@ -700,8 +754,12 @@ export async function captureDocumentBlockSnapshotAsync(params: {
   textBoxes: FreeTextBox[];
   stamps: PdfStampItem[];
   redactions: PdfRedactionRect[];
+  pageImages?: NoteImage[];
+  pageOverlays?: PageOverlayItem[];
+  pageHighlights?: PdfTextHighlightRect[];
   watermark?: PdfWatermarkConfig;
   headerFooter?: PdfHeaderFooterConfig;
+  rotationDeg?: number;
 }): Promise<CapturedBlockResult> {
   const hasRenderedImage = Boolean(params.pdfPageData?.renderedImageUri);
   const base = captureDocumentBlockSnapshot({
@@ -718,17 +776,23 @@ export async function captureDocumentBlockSnapshotAsync(params: {
     textBoxes: params.textBoxes,
     redactions: params.redactions,
     hasRenderedImage,
+    rotationDeg: params.rotationDeg,
   });
 
   if (Platform.OS !== 'web' || typeof document === 'undefined') return base;
 
   try {
-    const scale = base.width * base.height > 300000 ? 1.5 : 2;
+    const rawCropW = base.cropRect.width;
+    const rawCropH = base.cropRect.height;
+    const scale = rawCropW * rawCropH > 300000 ? 1.5 : 2;
     const composite = await renderCompositePageToCanvas({
       pageNumber: params.pdfPage?.pageNumber || 1,
       totalPages: params.pdfPage?.totalPages || 1,
       pageWidth: params.pageWidth,
       pageHeight: params.pageHeight,
+      basePageWidth: params.basePageWidth,
+      basePageHeight: params.basePageHeight,
+      marginConfig: params.marginConfig ?? undefined,
       isPdfMode: params.isPdfMode,
       isNightMode: params.isNightMode,
       paperTemplate: params.paperTemplate,
@@ -737,6 +801,9 @@ export async function captureDocumentBlockSnapshotAsync(params: {
       textBoxes: params.textBoxes,
       stamps: params.stamps,
       redactions: params.redactions,
+      pageImages: params.pageImages,
+      pageOverlays: params.pageOverlays,
+      pageHighlights: params.pageHighlights,
       watermark: params.watermark,
       headerFooter: params.headerFooter,
       scale,
@@ -746,25 +813,30 @@ export async function captureDocumentBlockSnapshotAsync(params: {
     const cropX = Math.max(0, Math.round(params.cropRect.x));
     const cropY = Math.max(0, Math.round(params.cropRect.y));
     const out = document.createElement('canvas');
-    out.width = Math.round(base.width * scale);
-    out.height = Math.round(base.height * scale);
+    out.width = Math.round(rawCropW * scale);
+    out.height = Math.round(rawCropH * scale);
     const octx = out.getContext('2d');
     if (!octx) return base;
     octx.drawImage(
       composite,
       cropX * scale,
       cropY * scale,
-      base.width * scale,
-      base.height * scale,
+      rawCropW * scale,
+      rawCropH * scale,
       0,
       0,
       out.width,
       out.height
     );
-    octx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-    octx.lineWidth = 1;
-    octx.strokeRect(0.5, 0.5, out.width - 1, out.height - 1);
-    return { ...base, imageDataUrl: out.toDataURL('image/png') };
+    const normRot = (((Math.round(params.rotationDeg || 0) % 360) + 360) % 360);
+    const finalOut = normRot ? rotateBlockCanvas(out, normRot) : out;
+    const fctx = finalOut.getContext('2d');
+    if (fctx) {
+      fctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      fctx.lineWidth = 1;
+      fctx.strokeRect(0.5, 0.5, finalOut.width - 1, finalOut.height - 1);
+    }
+    return { ...base, imageDataUrl: finalOut.toDataURL('image/png') };
   } catch (err) {
     console.warn('Composite block capture fallback:', err);
     return base;
@@ -778,12 +850,31 @@ export async function copyBlockToClipboard(
   imageDataUrl: string | null,
   extractedText: string
 ): Promise<'image+text' | 'image' | 'text' | 'failed'> {
-  if (Platform.OS !== 'web' || typeof navigator === 'undefined') {
-    return 'text';
+  const textToCopy = extractedText || '[PDF 블록 캡처]';
+
+  if (Platform.OS !== 'web') {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const ExpoClipboard = require('expo-clipboard');
+      const setStringAsync =
+        ExpoClipboard?.setStringAsync || ExpoClipboard?.default?.setStringAsync;
+      if (typeof setStringAsync !== 'function') {
+        return 'failed';
+      }
+      const ok = await setStringAsync(textToCopy);
+      return ok !== false ? 'text' : 'failed';
+    } catch {
+      return 'failed';
+    }
   }
 
   // 1차 시도: 이미지 + 텍스트 동시 복사 (최신 Chromium / Edge / Safari ClipboardItem 지원)
-  if (imageDataUrl && navigator.clipboard && typeof (window as any).ClipboardItem !== 'undefined') {
+  if (
+    imageDataUrl &&
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof (window as any)?.ClipboardItem !== 'undefined'
+  ) {
     try {
       const res = await fetch(imageDataUrl);
       const blob = await res.blob();
@@ -807,8 +898,7 @@ export async function copyBlockToClipboard(
   }
 
   // 2차 시도: 텍스트 복사
-  const textToCopy = extractedText || '[PDF 블록 캡처]';
-  if (navigator.clipboard?.writeText) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(textToCopy);
       return 'text';
@@ -818,6 +908,9 @@ export async function copyBlockToClipboard(
   }
 
   // 3차 폴백: 임시 textarea execCommand
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') {
+    return 'failed';
+  }
   try {
     const ta = document.createElement('textarea');
     ta.value = textToCopy;
@@ -825,9 +918,9 @@ export async function copyBlockToClipboard(
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
+    const ok = document.execCommand('copy');
     document.body.removeChild(ta);
-    return 'text';
+    return ok ? 'text' : 'failed';
   } catch {
     return 'failed';
   }

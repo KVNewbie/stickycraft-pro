@@ -10,6 +10,13 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { AudioNote } from '../types/note';
+import {
+  ActiveRecordingSession,
+  isValidPlayableAudioUri,
+  startAudioRecording,
+} from '../utils/audioRecorder';
+import { UI_MESSAGES } from '../constants/uiMessages';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface VoiceNoteModalProps {
   visible: boolean;
@@ -22,20 +29,44 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
   onClose,
   onSaveAudio,
 }) => {
+  type VoicePhase = 'idle' | 'requesting_permission' | 'recording' | 'saving' | 'recorded' | 'error';
+  const [phase, setPhase] = useState<VoicePhase>('idle');
   const [isRecording, setIsRecording] = useState(false);
   const [recordedUri, setRecordedUri] = useState<string | null>(null);
   const [recordedDuration, setRecordedDuration] = useState(0);
   const [timerSec, setTimerSec] = useState(0);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showClosePrompt, setShowClosePrompt] = useState(false);
   const timerSecRef = useRef(0);
+  const recordingStartMsRef = useRef(0);
 
-  const mediaRecorderRef = useRef<any>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const sessionRef = useRef<ActiveRecordingSession | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const timerIntervalRef = useRef<any>(null);
+
+  const handleRequestCloseModal = () => {
+    if (isRecording || Boolean(recordedUri) || phase === 'requesting_permission') {
+      setShowClosePrompt(true);
+      return;
+    }
+    onClose();
+  };
+
+  useWebEscapeKey(visible, handleRequestCloseModal);
 
   useEffect(() => {
     if (!visible) {
       handleReset();
     }
+    return () => {
+      if (timerIntervalRef.current) {
+        clearInterval(timerIntervalRef.current);
+        timerIntervalRef.current = null;
+      }
+      abortRef.current?.abort();
+      sessionRef.current?.cancel();
+      sessionRef.current = null;
+    };
   }, [visible]);
 
   const handleReset = () => {
@@ -43,102 +74,111 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
     }
-    if (mediaRecorderRef.current && isRecording) {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch (e) {}
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
     }
+    if (sessionRef.current) {
+      sessionRef.current.cancel();
+      sessionRef.current = null;
+    }
+    setPhase('idle');
     setIsRecording(false);
     setRecordedUri(null);
     setRecordedDuration(0);
     setTimerSec(0);
+    setErrorMsg(null);
+    setShowClosePrompt(false);
     timerSecRef.current = 0;
-    audioChunksRef.current = [];
+    recordingStartMsRef.current = 0;
   };
 
   const startRecording = async () => {
-    if (Platform.OS === 'web') {
-      try {
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          throw new Error('getUserMedia not supported');
-        }
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const mediaRecorder = new (window as any).MediaRecorder(stream);
-        mediaRecorderRef.current = mediaRecorder;
-        audioChunksRef.current = [];
+    setErrorMsg(null);
+    setRecordedUri(null);
+    setShowClosePrompt(false);
+    setPhase('requesting_permission');
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-        mediaRecorder.ondataavailable = (event: any) => {
-          if (event.data && event.data.size > 0) {
-            audioChunksRef.current.push(event.data);
-          }
-        };
-
-        mediaRecorder.onstop = () => {
-          const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-          const audioUrl = URL.createObjectURL(audioBlob);
-          setRecordedUri(audioUrl);
-          setRecordedDuration(Math.max(1, timerSecRef.current));
-          stream.getTracks().forEach((track) => track.stop());
-        };
-
-        mediaRecorder.start();
-        setIsRecording(true);
-        setTimerSec(0);
-        timerSecRef.current = 0;
-
-        timerIntervalRef.current = setInterval(() => {
-          setTimerSec((prev) => {
-            const next = prev + 1;
-            timerSecRef.current = next;
-            return next;
-          });
-        }, 1000);
-      } catch (err) {
-        console.warn('Microphone permission error or simulated mode', err);
-        // Fallback simulated recording
-        setIsRecording(true);
-        setTimerSec(0);
-        timerSecRef.current = 0;
-        timerIntervalRef.current = setInterval(() => {
-          setTimerSec((prev) => {
-            const next = prev + 1;
-            timerSecRef.current = next;
-            return next;
-          });
-        }, 1000);
+    try {
+      const session = await startAudioRecording(controller.signal);
+      if (controller.signal.aborted) {
+        session.cancel();
+        return;
       }
-    } else {
-      Alert.alert('음성 녹음 안내', '네이티브 음성 녹음 기능이 준비 중입니다.');
+      sessionRef.current = session;
+      recordingStartMsRef.current = Date.now();
+      setPhase('recording');
+      setIsRecording(true);
+      setTimerSec(0);
+      timerSecRef.current = 0;
+
+      timerIntervalRef.current = setInterval(() => {
+        const elapsed = Math.max(0, Math.floor((Date.now() - recordingStartMsRef.current) / 1000));
+        if (elapsed !== timerSecRef.current) {
+          timerSecRef.current = elapsed;
+          setTimerSec(elapsed);
+        }
+      }, 250);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : UI_MESSAGES.AUDIO_RECORD_START_FAILED;
+      setPhase('error');
+      setErrorMsg(msg);
+      if (Platform.OS !== 'web') {
+        Alert.alert('음성 녹음 안내', msg);
+      }
     }
   };
 
-  const stopRecording = () => {
+  const stopRecording = async (): Promise<{ uri: string; duration: number } | null> => {
     if (timerIntervalRef.current) {
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
     }
     setIsRecording(false);
+    setPhase('saving');
 
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch (e) {
-        console.error('Stop recording error', e);
+    const active = sessionRef.current;
+    sessionRef.current = null;
+    if (!active) {
+      setPhase('idle');
+      return null;
+    }
+
+    try {
+      const res = await active.stop();
+      if (!isValidPlayableAudioUri(res.uri)) {
+        setPhase('error');
+        setErrorMsg(UI_MESSAGES.AUDIO_RECORD_SAVE_FAILED);
+        return null;
       }
-    } else {
-      // Mock sound clip if browser media recorder wasn't available
-      const mockUri = 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
-      setRecordedUri(mockUri);
-      setRecordedDuration(Math.max(2, timerSecRef.current));
+      const dur = Math.max(1, timerSecRef.current || res.durationSec);
+      setRecordedUri(res.uri);
+      setRecordedDuration(dur);
+      setPhase('recorded');
+      return { uri: res.uri, duration: dur };
+    } catch (err) {
+      setPhase('error');
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : UI_MESSAGES.AUDIO_RECORD_SAVE_FAILED
+      );
+      return null;
     }
   };
 
   const handleSave = () => {
-    const finalDuration = recordedDuration || Math.max(2, timerSecRef.current);
+    if (!recordedUri || !isValidPlayableAudioUri(recordedUri)) return;
+    const finalDuration = Math.max(1, recordedDuration || timerSecRef.current);
     const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     const audioItem: AudioNote = {
       id: 'audio_' + Date.now(),
-      uri: recordedUri || 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3',
+      uri: recordedUri,
       duration: finalDuration,
       createdAt: Date.now(),
       title: `녹음 (${nowStr})`,
@@ -148,21 +188,66 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
     onClose();
   };
 
+  const handleSaveAndClose = async () => {
+    setShowClosePrompt(false);
+    let uriToSave = recordedUri;
+    let durToSave = Math.max(1, recordedDuration || timerSecRef.current);
+    if (isRecording) {
+      const stopped = await stopRecording();
+      if (!stopped) return;
+      uriToSave = stopped.uri;
+      durToSave = stopped.duration;
+    }
+    if (!uriToSave || !isValidPlayableAudioUri(uriToSave)) {
+      onClose();
+      return;
+    }
+    const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+    onSaveAudio({
+      id: 'audio_' + Date.now(),
+      uri: uriToSave,
+      duration: durToSave,
+      createdAt: Date.now(),
+      title: `녹음 (${nowStr})`,
+    });
+    onClose();
+  };
+
+  const handleDiscardAndClose = () => {
+    handleReset();
+    onClose();
+  };
+
   const formatTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
     const s = sec % 60;
     return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
+  if (!visible) return null;
+
+  const phaseBadgeLabel =
+    phase === 'requesting_permission'
+      ? '권한 대기'
+      : phase === 'recording'
+      ? '녹음 중'
+      : phase === 'saving'
+      ? '저장 중'
+      : phase === 'recorded'
+      ? '녹음 완료'
+      : phase === 'error'
+      ? '오류'
+      : '준비됨';
+
   return (
     <Modal
       visible={visible}
       transparent
       animationType="fade"
-      onRequestClose={onClose}
+      onRequestClose={handleRequestCloseModal}
     >
       <View style={styles.overlay}>
-        <View style={styles.container}>
+        <View style={styles.container} accessibilityViewIsModal role="dialog" aria-modal={true}>
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.titleWrap}>
@@ -170,13 +255,40 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
                 <Ionicons name="mic" size={18} color="#2563EB" />
               </View>
               <View>
-                <Text style={styles.title}>Noteshelf & Jnotes 음성 녹음</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Text style={styles.title}>Noteshelf & Jnotes 음성 녹음</Text>
+                  <View
+                    testID="voice-modal-phase-badge"
+                    style={[
+                      styles.phaseBadge,
+                      phase === 'recording' && { backgroundColor: '#FEE2E2' },
+                      phase === 'requesting_permission' && { backgroundColor: '#DBEAFE' },
+                      phase === 'saving' && { backgroundColor: '#FEF3C7' },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.phaseBadgeText,
+                        phase === 'recording' && { color: '#DC2626' },
+                        phase === 'requesting_permission' && { color: '#1D4ED8' },
+                        phase === 'saving' && { color: '#B45309' },
+                      ]}
+                    >
+                      {phaseBadgeLabel}
+                    </Text>
+                  </View>
+                </View>
                 <Text style={styles.subtitle}>
                   회의, 강의, 순간의 생각을 목소리로 생생하게 기록하세요!
                 </Text>
               </View>
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity
+              onPress={handleRequestCloseModal}
+              style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="음성 녹음 닫기"
+            >
               <Ionicons name="close" size={22} color="#64748B" />
             </TouchableOpacity>
           </View>
@@ -191,11 +303,13 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
             >
               <TouchableOpacity
                 testID="record-button"
+                disabled={phase === 'requesting_permission' || phase === 'saving'}
                 style={[
                   styles.recordBtn,
                   isRecording && styles.recordBtnActive,
+                  (phase === 'requesting_permission' || phase === 'saving') && { opacity: 0.65 },
                 ]}
-                onPress={isRecording ? stopRecording : startRecording}
+                onPress={isRecording ? () => void stopRecording() : () => void startRecording()}
                 activeOpacity={0.8}
               >
                 <Ionicons
@@ -206,8 +320,9 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
               </TouchableOpacity>
             </View>
 
-            {/* Timer Display */}
+            {/* Timer Display (fixed-width tabular-nums) */}
             <Text
+              testID="voice-modal-timer"
               style={[
                 styles.timerText,
                 isRecording && styles.timerTextRecording,
@@ -217,7 +332,13 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
             </Text>
 
             <Text style={styles.statusGuide}>
-              {isRecording
+              {errorMsg
+                ? `⚠️ ${errorMsg}`
+                : phase === 'requesting_permission'
+                ? '마이크 권한 확인 중입니다… (권한 대기)'
+                : phase === 'saving'
+                ? '녹음 파일을 저장하는 중입니다… (저장 중)'
+                : isRecording
                 ? '🔴 음성을 녹음하는 중입니다... (탭하여 정지)'
                 : recordedUri
                 ? '✨ 녹음이 완료되었습니다! 아래 버튼을 눌러 메모에 첨부하세요.'
@@ -225,19 +346,54 @@ export const VoiceNoteModal: React.FC<VoiceNoteModalProps> = ({
             </Text>
           </View>
 
+          {/* Close Confirmation Prompt */}
+          {showClosePrompt && (
+            <View style={styles.closeConfirmBox} testID="voice-close-confirm-modal">
+              <Text style={styles.closeConfirmTitle}>
+                {isRecording ? '녹음이 진행 중입니다. 닫기 전에 선택하세요.' : '저장하지 않은 녹음이 있습니다.'}
+              </Text>
+              <View style={styles.closeConfirmActions}>
+                <TouchableOpacity
+                  style={styles.closeConfirmPrimary}
+                  onPress={() => void handleSaveAndClose()}
+                  accessibilityRole="button"
+                  accessibilityLabel="저장하고 닫기"
+                >
+                  <Text style={styles.closeConfirmPrimaryText}>저장하고 닫기</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.closeConfirmSecondary}
+                  onPress={() => setShowClosePrompt(false)}
+                  accessibilityRole="button"
+                  accessibilityLabel="계속 녹음"
+                >
+                  <Text style={styles.closeConfirmSecondaryText}>계속 녹음</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.closeConfirmDanger}
+                  onPress={handleDiscardAndClose}
+                  accessibilityRole="button"
+                  accessibilityLabel="녹음 버리기"
+                >
+                  <Text style={styles.closeConfirmDangerText}>녹음 버리기</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
           {/* Action Buttons */}
           <View style={styles.footer}>
-            <TouchableOpacity onPress={onClose} style={styles.cancelBtn}>
+            <TouchableOpacity onPress={handleRequestCloseModal} style={styles.cancelBtn}>
               <Text style={styles.cancelBtnText}>취소</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
               testID="attach-audio-button"
               onPress={handleSave}
-              disabled={!recordedUri && timerSec === 0}
+              disabled={!recordedUri || phase === 'saving'}
               style={[
                 styles.attachBtn,
-                (!recordedUri && timerSec === 0) && styles.attachBtnDisabled,
+                (!recordedUri || phase === 'saving') && styles.attachBtnDisabled,
               ]}
               activeOpacity={0.85}
             >
@@ -395,5 +551,70 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  phaseBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9',
+  },
+  phaseBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#475569',
+  },
+  closeConfirmBox: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    padding: 12,
+    gap: 8,
+    marginBottom: 4,
+  },
+  closeConfirmTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  closeConfirmActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  closeConfirmPrimary: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: '#2563EB',
+  },
+  closeConfirmPrimaryText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  closeConfirmSecondary: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  closeConfirmSecondaryText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1D4ED8',
+  },
+  closeConfirmDanger: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: '#FEE2E2',
+  },
+  closeConfirmDangerText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#DC2626',
   },
 });

@@ -15,30 +15,58 @@ export function useEditorAutosave<T>(
   const latest = useRef(snapshot);
   const saved = useRef(snapshot);
   const writer = useRef(write);
+  latest.current = snapshot;
+  writer.current = write;
   const [status, setStatus] = useState<SaveStatus>('idle');
   const mounted = useRef(true);
+  const cancelled = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlight = useRef<Promise<boolean> | null>(null);
+
+  const cancelPending = useCallback(() => {
+    cancelled.current = true;
+    if (timer.current !== null) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
+    saved.current = latest.current;
+  }, []);
 
   const flush = useCallback((): Promise<boolean> => {
     if (timer.current !== null) {
       clearTimeout(timer.current);
       timer.current = null;
     }
+    if (cancelled.current) return Promise.resolve(true);
     if (inFlight.current) return inFlight.current;
     if (latest.current === null || latest.current === saved.current) return Promise.resolve(true);
 
     const run = async () => {
       try {
-        while (latest.current !== null && latest.current !== saved.current) {
+        while (
+          !cancelled.current &&
+          latest.current !== null &&
+          latest.current !== saved.current
+        ) {
           const next = latest.current;
-          await writer.current(next);
+          try {
+            await writer.current(next);
+          } catch (err: any) {
+            const msg = String(err?.message || err || '');
+            if (msg.includes('CROSS_TAB_LOCK_TIMEOUT')) {
+              await new Promise((resolve) => setTimeout(resolve, 150));
+              if (cancelled.current) break;
+              await writer.current(next);
+            } else {
+              throw err;
+            }
+          }
           saved.current = next;
         }
-        if (mounted.current) setStatus('saved');
+        if (mounted.current && !cancelled.current) setStatus('saved');
         return true;
       } catch {
-        if (mounted.current) setStatus('error');
+        if (mounted.current && !cancelled.current) setStatus('error');
         return false;
       } finally {
         inFlight.current = null;
@@ -52,7 +80,7 @@ export function useEditorAutosave<T>(
   useLayoutEffect(() => {
     writer.current = write;
     latest.current = snapshot;
-    if (snapshot === null || snapshot === saved.current) return;
+    if (cancelled.current || snapshot === null || snapshot === saved.current) return;
     setStatus('saving');
     // Keep a bounded interval even when the user types continuously.
     if (timer.current === null) timer.current = setTimeout(flush, 400);
@@ -90,5 +118,5 @@ export function useEditorAutosave<T>(
   }, [flush]);
 
   const label = { idle: '', saving: '저장 중…', saved: '저장됨', error: '저장 실패 · 다시 시도' }[status];
-  return { flush, close, label, status };
+  return { flush, cancelPending, close, label, status };
 }

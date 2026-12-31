@@ -7,26 +7,74 @@ import {
   TouchableOpacity,
   Platform,
   PanResponder,
-  GestureResponderEvent,
   PanResponderGestureState,
 } from 'react-native';
-import { Trash2, GripHorizontal, Type, Palette, Check } from 'lucide-react-native';
-import { FreeTextBox } from '../types/note';
+import { Trash2, GripHorizontal, Type, Check } from 'lucide-react-native';
+import {
+  FreeTextBox,
+  RichTextStyleSpan,
+  TextAlignOption,
+  TextFontFamilyId,
+} from '../types/note';
+import {
+  FORMAT_TEXT_COLORS,
+  applySpanFormatToRange,
+  clampLetterSpacing,
+  clampLineHeightMultiplier,
+  clampParagraphSpacing,
+  cycleFontSize,
+  getEffectiveFontFamilyCss,
+  getSelectionFormatState,
+  normalizeRichSpans,
+  spliceTextWithSpans,
+  stepFontSize,
+} from '../utils/richTextFormatting';
+import {
+  RichSelectionRange,
+  RichTextSurface,
+  RichTextSurfaceHandle,
+} from './RichTextSurface';
+import { FontAndSizePickerPopover } from './FontAndSizePickerPopover';
+import { SelectionFormatMiniBar } from './SelectionFormatMiniBar';
+import {
+  rotateScreenDeltaToLogical,
+  snapPointToGridOrGuide,
+} from '../utils/pdfMarginExport';
 
 interface DraggableTextBoxProps {
   textBox: FreeTextBox;
   containerWidth: number;
   containerHeight: number;
+  zoomScale?: number;
+  pageRotationDeg?: number;
+  snapGuidesX?: number[];
+  snapGuidesY?: number[];
+  snapStrength?: 'off' | 'light' | 'strong';
   isSelected: boolean;
   onSelect: (id: string) => void;
-  onUpdate: (id: string, updates: Partial<FreeTextBox>) => void;
+  onUpdate: (id: string, updates: Partial<FreeTextBox>, options?: { recordUndo?: boolean }) => void;
   onDelete: (id: string) => void;
 }
+
+const preventWebControlBlur =
+  Platform.OS === 'web'
+    ? ({
+        onMouseDown: (e: any) => {
+          e.preventDefault();
+          e.stopPropagation();
+        },
+      } as any)
+    : {};
 
 export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
   textBox,
   containerWidth,
   containerHeight,
+  zoomScale = 1,
+  pageRotationDeg = 0,
+  snapGuidesX,
+  snapGuidesY,
+  snapStrength = 'light',
   isSelected,
   onSelect,
   onUpdate,
@@ -35,26 +83,83 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
   const [posX, setPosX] = useState(textBox.x || 100);
   const [posY, setPosY] = useState(textBox.y || 100);
   const [text, setText] = useState(textBox.text || '');
+  const [spans, setSpans] = useState<RichTextStyleSpan[]>(
+    normalizeRichSpans((textBox.text || '').length, textBox.spans)
+  );
   const [fontSize, setFontSize] = useState(textBox.fontSize || 16);
+  const [fontFamily, setFontFamily] = useState<TextFontFamilyId>(textBox.fontFamily || 'system');
   const [color, setColor] = useState(textBox.color || '#1E293B');
   const [bgColor, setBgColor] = useState(textBox.backgroundColor || 'transparent');
+  const [letterSpacing, setLetterSpacing] = useState(clampLetterSpacing(textBox.letterSpacing));
+  const [lineHeightMultiplier, setLineHeightMultiplier] = useState(
+    clampLineHeightMultiplier(textBox.lineHeightMultiplier ?? 1.4)
+  );
+  const [paragraphSpacing, setParagraphSpacing] = useState(
+    clampParagraphSpacing(textBox.paragraphSpacing ?? 6)
+  );
+  const [textAlign, setTextAlign] = useState<TextAlignOption>(textBox.textAlign || 'left');
+  const [indentLevel, setIndentLevel] = useState<number>(textBox.indentLevel || 0);
+
   const [showColorPicker, setShowColorPicker] = useState(false);
+  const [fontPopoverTab, setFontPopoverTab] = useState<'font' | 'size' | 'spacing' | null>(null);
+  const [selectionRange, setSelectionRange] = useState<RichSelectionRange>({
+    start: 0,
+    end: 0,
+    rect: null,
+  });
+
+  const surfaceRef = useRef<RichTextSurfaceHandle>(null);
 
   // Dragging refs for web & native
   const posRef = useRef({ x: posX, y: posY });
   posRef.current = { x: posX, y: posY };
 
+  const layoutBoundsRef = useRef({
+    containerWidth,
+    containerHeight,
+    zoomScale,
+    pageRotationDeg,
+    snapGuidesX: snapGuidesX || [],
+    snapGuidesY: snapGuidesY || [],
+    snapStrength,
+  });
+  layoutBoundsRef.current = {
+    containerWidth,
+    containerHeight,
+    zoomScale,
+    pageRotationDeg,
+    snapGuidesX: snapGuidesX || [],
+    snapGuidesY: snapGuidesY || [],
+    snapStrength,
+  };
+
   const dragStartRef = useRef({ x: 0, y: 0 });
+  const dragOriginPosRef = useRef({ x: 0, y: 0 });
   const isDraggingRef = useRef(false);
 
   useEffect(() => {
     setPosX(textBox.x || 100);
     setPosY(textBox.y || 100);
     setText(textBox.text || '');
+    setSpans(normalizeRichSpans((textBox.text || '').length, textBox.spans));
     setFontSize(textBox.fontSize || 16);
+    setFontFamily(textBox.fontFamily || 'system');
     setColor(textBox.color || '#1E293B');
     setBgColor(textBox.backgroundColor || 'transparent');
+    setLetterSpacing(clampLetterSpacing(textBox.letterSpacing));
+    setLineHeightMultiplier(clampLineHeightMultiplier(textBox.lineHeightMultiplier ?? 1.4));
+    setParagraphSpacing(clampParagraphSpacing(textBox.paragraphSpacing ?? 6));
+    setTextAlign(textBox.textAlign || 'left');
+    setIndentLevel(textBox.indentLevel || 0);
   }, [textBox]);
+
+  useEffect(() => {
+    if (!isSelected) {
+      setShowColorPicker(false);
+      setFontPopoverTab(null);
+      setSelectionRange({ start: 0, end: 0, rect: null });
+    }
+  }, [isSelected]);
 
   // PanResponder for drag handling
   const panResponder = useRef(
@@ -68,8 +173,22 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
         onSelect(textBox.id);
       },
       onPanResponderMove: (_, gesture: PanResponderGestureState) => {
-        const nextX = Math.max(10, Math.min(containerWidth - 120, dragStartRef.current.x + gesture.dx));
-        const nextY = Math.max(10, Math.min(containerHeight - 60, dragStartRef.current.y + gesture.dy));
+        const b = layoutBoundsRef.current;
+        const delta = rotateScreenDeltaToLogical(
+          gesture.dx,
+          gesture.dy,
+          b.zoomScale,
+          b.pageRotationDeg
+        );
+        const snapped = snapPointToGridOrGuide(
+          dragStartRef.current.x + delta.dx,
+          dragStartRef.current.y + delta.dy,
+          b.snapStrength,
+          b.snapGuidesX,
+          b.snapGuidesY
+        );
+        const nextX = Math.max(10, Math.min(b.containerWidth - 120, snapped.x));
+        const nextY = Math.max(10, Math.min(b.containerHeight - 60, snapped.y));
         setPosX(nextX);
         setPosY(nextY);
       },
@@ -79,21 +198,36 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
     })
   ).current;
 
-  // Web desktop mouse drag handlers
+  // Web desktop mouse drag handlers (확대·회전 역변환 + 동료 텍스트 상자 기준선 스냅)
   const handleWebDragStart = (e: any) => {
     if (Platform.OS !== 'web') return;
     e.stopPropagation();
     isDraggingRef.current = true;
     dragStartRef.current = {
-      x: e.clientX - posRef.current.x,
-      y: e.clientY - posRef.current.y,
+      x: e.clientX,
+      y: e.clientY,
     };
+    dragOriginPosRef.current = { ...posRef.current };
     onSelect(textBox.id);
 
     const onMouseMove = (ev: MouseEvent) => {
       if (!isDraggingRef.current) return;
-      const nextX = Math.max(10, Math.min(containerWidth - 120, ev.clientX - dragStartRef.current.x));
-      const nextY = Math.max(10, Math.min(containerHeight - 60, ev.clientY - dragStartRef.current.y));
+      const b = layoutBoundsRef.current;
+      const delta = rotateScreenDeltaToLogical(
+        ev.clientX - dragStartRef.current.x,
+        ev.clientY - dragStartRef.current.y,
+        b.zoomScale,
+        b.pageRotationDeg
+      );
+      const snapped = snapPointToGridOrGuide(
+        dragOriginPosRef.current.x + delta.dx,
+        dragOriginPosRef.current.y + delta.dy,
+        b.snapStrength,
+        b.snapGuidesX,
+        b.snapGuidesY
+      );
+      const nextX = Math.max(10, Math.min(b.containerWidth - 120, snapped.x));
+      const nextY = Math.max(10, Math.min(b.containerHeight - 60, snapped.y));
       setPosX(nextX);
       setPosY(nextY);
     };
@@ -111,50 +245,82 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
     window.addEventListener('mouseup', onMouseUp);
   };
 
-  const handleTextChange = (val: string) => {
-    setText(val);
-    onUpdate(textBox.id, { text: val });
+  const handleTextAndSpansChange = (nextText: string, nextSpans: RichTextStyleSpan[]) => {
+    setText(nextText);
+    setSpans(nextSpans);
+    onUpdate(textBox.id, { text: nextText, spans: nextSpans }, { recordUndo: true });
   };
 
-  const FONT_SIZE_STEPS = [12, 16, 20, 26, 34];
   const handleCycleFontSize = () => {
-    const curIdx = FONT_SIZE_STEPS.indexOf(fontSize);
-    const nextSize = curIdx >= 0 ? FONT_SIZE_STEPS[(curIdx + 1) % FONT_SIZE_STEPS.length] : 16;
+    const nextSize = cycleFontSize(fontSize);
     setFontSize(nextSize);
-    onUpdate(textBox.id, { fontSize: nextSize });
+    onUpdate(textBox.id, { fontSize: nextSize }, { recordUndo: true });
   };
 
   const handleStepFontSize = (dir: -1 | 1) => {
-    const curIdx = FONT_SIZE_STEPS.indexOf(fontSize);
-    let nextIdx = curIdx >= 0 ? curIdx + dir : 1;
-    nextIdx = Math.max(0, Math.min(FONT_SIZE_STEPS.length - 1, nextIdx));
-    const nextSize = FONT_SIZE_STEPS[nextIdx];
+    const nextSize = stepFontSize(fontSize, dir);
     setFontSize(nextSize);
-    onUpdate(textBox.id, { fontSize: nextSize });
+    onUpdate(textBox.id, { fontSize: nextSize }, { recordUndo: true });
   };
 
   const handleCycleBgColor = () => {
     const nextBg =
       bgColor === 'transparent'
-        ? '#FEF08A' // post-it yellow
+        ? '#FEF08A'
         : bgColor === '#FEF08A'
-        ? 'rgba(255, 255, 255, 0.92)' // clean paper white
+        ? 'rgba(255, 255, 255, 0.92)'
         : 'transparent';
     setBgColor(nextBg);
-    onUpdate(textBox.id, { backgroundColor: nextBg });
+    onUpdate(textBox.id, { backgroundColor: nextBg }, { recordUndo: true });
   };
 
-  const handleSelectColor = (selectedColor: string) => {
+  const handleSelectBoxColor = (selectedColor: string) => {
     setColor(selectedColor);
     setShowColorPicker(false);
-    onUpdate(textBox.id, { color: selectedColor });
+    onUpdate(textBox.id, { color: selectedColor }, { recordUndo: true });
   };
 
-  const TEXT_COLORS = ['#1E293B', '#2563EB', '#DC2626', '#059669', '#7C3AED', '#EA580C'];
+  const getActiveSelection = (): { start: number; end: number } => {
+    const fromState = selectionRange;
+    if (fromState.end > fromState.start) {
+      return { start: fromState.start, end: fromState.end };
+    }
+    const fromRef = surfaceRef.current?.getSelection();
+    if (fromRef && fromRef.end > fromRef.start) {
+      return { start: fromRef.start, end: fromRef.end };
+    }
+    return { start: 0, end: 0 };
+  };
+
+  const applySelectionFormat = (patch: {
+    toggleBold?: boolean;
+    toggleUnderline?: boolean;
+    color?: string | null;
+  }) => {
+    const range = getActiveSelection();
+    if (range.end <= range.start) return;
+    const nextSpans = applySpanFormatToRange(text, spans, range, patch);
+    setSpans(nextSpans);
+    onUpdate(textBox.id, { spans: nextSpans }, { recordUndo: true });
+    surfaceRef.current?.restoreSelection(range);
+  };
+
+  const selectedLen = Math.max(0, selectionRange.end - selectionRange.start);
+  const selFormatState = getSelectionFormatState(text, spans, selectionRange);
 
   const lineCount = Math.max(1, (text || '').split('\n').length);
-  const computedLineHeight = Math.round(fontSize * 1.38);
-  const computedMinHeight = Math.max(computedLineHeight + 12, lineCount * computedLineHeight + 12);
+  const autoFitMode = textBox.autoFitMode || 'none';
+  const effectiveDisplayFontSize =
+    autoFitMode === 'shrink_font' && text.length > 60
+      ? Math.max(11, Math.round(fontSize * Math.max(0.72, 60 / Math.max(60, text.length))))
+      : fontSize;
+  const computedLineHeight = Math.round(effectiveDisplayFontSize * lineHeightMultiplier);
+  const computedMinHeight = Math.max(
+    computedLineHeight + 12,
+    (autoFitMode === 'grow_box' ? lineCount + 1 : lineCount) * computedLineHeight +
+      Math.max(0, lineCount - 1) * paragraphSpacing +
+      12
+  );
 
   return (
     <View
@@ -170,11 +336,23 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
         },
       ]}
       onTouchStart={() => onSelect(textBox.id)}
-      {...(Platform.OS === 'web' ? ({ onClick: () => onSelect(textBox.id) } as any) : {})}
+      {...(Platform.OS === 'web'
+        ? ({
+            'data-textbox-wrapper': 'true',
+            onMouseDown: (e: any) => {
+              e.stopPropagation();
+              onSelect(textBox.id);
+            },
+            onClick: (e: any) => {
+              e.stopPropagation();
+              onSelect(textBox.id);
+            },
+          } as any)
+        : {})}
     >
       {/* Selection Control Header Bar */}
       {isSelected && (
-        <View style={styles.floatingControlsBar}>
+        <View style={styles.floatingControlsBar} {...preventWebControlBlur}>
           {/* Drag Handle */}
           <View
             style={styles.dragHandle}
@@ -188,16 +366,20 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
           <TouchableOpacity
             style={styles.pillBtn}
             onPress={() => handleStepFontSize(-1)}
-            {...(Platform.OS === 'web' ? ({ onClick: () => handleStepFontSize(-1) } as any) : {})}
+            accessibilityRole="button"
+            accessibilityLabel="글자 크기 축소"
+            {...preventWebControlBlur}
           >
             <Text style={styles.pillBtnText}>A-</Text>
           </TouchableOpacity>
 
-          {/* Font Size Toggle */}
+          {/* Font Size Toggle / Picker */}
           <TouchableOpacity
             style={styles.pillBtn}
             onPress={handleCycleFontSize}
-            {...(Platform.OS === 'web' ? ({ onClick: handleCycleFontSize } as any) : {})}
+            accessibilityRole="button"
+            accessibilityLabel={`글자 크기 ${fontSize}px 변경`}
+            {...preventWebControlBlur}
           >
             <Text style={styles.pillBtnText}>{fontSize}px</Text>
           </TouchableOpacity>
@@ -206,16 +388,37 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
           <TouchableOpacity
             style={styles.pillBtn}
             onPress={() => handleStepFontSize(1)}
-            {...(Platform.OS === 'web' ? ({ onClick: () => handleStepFontSize(1) } as any) : {})}
+            accessibilityRole="button"
+            accessibilityLabel="글자 크기 확대"
+            {...preventWebControlBlur}
           >
             <Text style={styles.pillBtnText}>A+</Text>
+          </TouchableOpacity>
+
+          {/* Font & Size & Spacing Preview Picker */}
+          <TouchableOpacity
+            style={[styles.pillBtn, fontPopoverTab !== null && styles.pillBtnActive]}
+            onPress={() => {
+              setShowColorPicker(false);
+              setFontPopoverTab((prev) => (prev ? null : 'font'));
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="글꼴 크기 간격 선택 열기"
+            {...preventWebControlBlur}
+          >
+            <Type size={12} color={fontPopoverTab ? '#1D4ED8' : '#334155'} />
           </TouchableOpacity>
 
           {/* Color Picker Toggle */}
           <TouchableOpacity
             style={styles.pillBtn}
-            onPress={() => setShowColorPicker(!showColorPicker)}
-            {...(Platform.OS === 'web' ? ({ onClick: () => setShowColorPicker(!showColorPicker) } as any) : {})}
+            onPress={() => {
+              setFontPopoverTab(null);
+              setShowColorPicker((prev) => !prev);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="텍스트 색상 선택 열기"
+            {...preventWebControlBlur}
           >
             <View style={[styles.colorPreviewDot, { backgroundColor: color }]} />
           </TouchableOpacity>
@@ -224,10 +427,37 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
           <TouchableOpacity
             style={styles.pillBtn}
             onPress={handleCycleBgColor}
-            {...(Platform.OS === 'web' ? ({ onClick: handleCycleBgColor } as any) : {})}
+            accessibilityRole="button"
+            accessibilityLabel="텍스트 상자 배경 전환"
+            {...preventWebControlBlur}
           >
             <Text style={styles.pillBtnText}>
               {bgColor === 'transparent' ? '투명' : bgColor === '#FEF08A' ? '노랑' : '흰색'}
+            </Text>
+          </TouchableOpacity>
+
+          {/* Auto-Fit Mode Cycle (101 · 상자 자동 맞춤) */}
+          <TouchableOpacity
+            style={styles.pillBtn}
+            onPress={() => {
+              const order: Array<'none' | 'grow_box' | 'shrink_font'> = [
+                'none',
+                'grow_box',
+                'shrink_font',
+              ];
+              const nextMode = order[(order.indexOf(autoFitMode as any) + 1) % order.length];
+              onUpdate(textBox.id, { autoFitMode: nextMode }, { recordUndo: true });
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="텍스트 상자 자동 맞춤 전환"
+            {...preventWebControlBlur}
+          >
+            <Text style={styles.pillBtnText}>
+              {autoFitMode === 'grow_box'
+                ? '확장'
+                : autoFitMode === 'shrink_font'
+                ? '축소'
+                : '고정'}
             </Text>
           </TouchableOpacity>
 
@@ -235,22 +465,46 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
           <TouchableOpacity
             style={styles.deleteBtn}
             onPress={() => onDelete(textBox.id)}
-            {...(Platform.OS === 'web' ? ({ onClick: () => onDelete(textBox.id) } as any) : {})}
+            accessibilityRole="button"
+            accessibilityLabel="텍스트 상자 삭제"
+            {...preventWebControlBlur}
           >
             <Trash2 size={13} color="#EF4444" />
           </TouchableOpacity>
         </View>
       )}
 
-      {/* Color Picker Popover */}
+      {/* Selection-only Mini Formatting Bar (굵게 · 밑줄 · 선택 색상 · 글꼴/간격) */}
+      {isSelected && selectedLen > 0 && (
+        <View style={styles.miniBarAnchor}>
+          <SelectionFormatMiniBar
+            visible={true}
+            isBold={selFormatState.isBold}
+            isUnderline={selFormatState.isUnderline}
+            activeColor={selFormatState.activeColor}
+            selectedLength={selectedLen}
+            onToggleBold={() => applySelectionFormat({ toggleBold: true })}
+            onToggleUnderline={() => applySelectionFormat({ toggleUnderline: true })}
+            onSelectColor={(c) => applySelectionFormat({ color: c })}
+            onOpenFontMenu={() => {
+              setShowColorPicker(false);
+              setFontPopoverTab((prev) => (prev ? null : 'font'));
+            }}
+          />
+        </View>
+      )}
+
+      {/* Box Color Picker Popover */}
       {isSelected && showColorPicker && (
-        <View style={styles.colorPopover}>
-          {TEXT_COLORS.map((c) => (
+        <View style={styles.colorPopover} {...preventWebControlBlur}>
+          {FORMAT_TEXT_COLORS.map((c) => (
             <TouchableOpacity
               key={c}
               style={[styles.colorOption, { backgroundColor: c }]}
-              onPress={() => handleSelectColor(c)}
-              {...(Platform.OS === 'web' ? ({ onClick: () => handleSelectColor(c) } as any) : {})}
+              onPress={() => handleSelectBoxColor(c)}
+              accessibilityRole="button"
+              accessibilityLabel={`텍스트 색상 ${c}`}
+              {...preventWebControlBlur}
             >
               {color === c && <Check size={11} color="#FFFFFF" strokeWidth={3} />}
             </TouchableOpacity>
@@ -258,25 +512,117 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
         </View>
       )}
 
-      {/* Main Text Input */}
-      <TextInput
-        style={[
-          styles.textInput,
-          {
-            fontSize,
-            color,
-            lineHeight: computedLineHeight,
-            minHeight: computedMinHeight,
-          },
-        ]}
-        value={text}
-        onChangeText={handleTextChange}
-        onFocus={() => onSelect(textBox.id)}
-        placeholder="텍스트 입력..."
-        placeholderTextColor="#94A3B8"
-        multiline
-        autoFocus={isSelected && text === ''}
-      />
+      {/* Font / Size / Spacing Preview Popover */}
+      {isSelected && fontPopoverTab !== null && (
+        <View style={styles.fontPopoverAnchor}>
+          <FontAndSizePickerPopover
+            visible={true}
+            compact
+            initialTab={fontPopoverTab}
+            fontFamily={fontFamily}
+            fontSize={fontSize}
+            letterSpacing={letterSpacing}
+            lineHeightMultiplier={lineHeightMultiplier}
+            paragraphSpacing={paragraphSpacing}
+            textAlign={textAlign}
+            indentLevel={indentLevel}
+            onChangeFontFamily={(nextFont) => {
+              setFontFamily(nextFont);
+              onUpdate(textBox.id, { fontFamily: nextFont }, { recordUndo: true });
+            }}
+            onChangeFontSize={(nextSize) => {
+              setFontSize(nextSize);
+              onUpdate(textBox.id, { fontSize: nextSize }, { recordUndo: true });
+            }}
+            onChangeLetterSpacing={(nextLs) => {
+              setLetterSpacing(nextLs);
+              onUpdate(textBox.id, { letterSpacing: nextLs }, { recordUndo: true });
+            }}
+            onChangeLineHeightMultiplier={(nextLh) => {
+              setLineHeightMultiplier(nextLh);
+              onUpdate(textBox.id, { lineHeightMultiplier: nextLh }, { recordUndo: true });
+            }}
+            onChangeParagraphSpacing={(nextPs) => {
+              setParagraphSpacing(nextPs);
+              onUpdate(textBox.id, { paragraphSpacing: nextPs }, { recordUndo: true });
+            }}
+            onChangeTextAlign={(nextAlign) => {
+              setTextAlign(nextAlign);
+              onUpdate(textBox.id, { textAlign: nextAlign }, { recordUndo: true });
+            }}
+            onChangeIndentLevel={(nextIndent) => {
+              setIndentLevel(nextIndent);
+              onUpdate(textBox.id, { indentLevel: nextIndent }, { recordUndo: true });
+            }}
+            onClose={() => setFontPopoverTab(null)}
+          />
+        </View>
+      )}
+
+      {/* Main Rich Text Surface (Web DOM) / TextInput (Native & Headless) */}
+      {Platform.OS === 'web' &&
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function' ? (
+        <RichTextSurface
+          ref={surfaceRef}
+          value={text}
+          spans={spans}
+          onChangeTextAndSpans={handleTextAndSpansChange}
+          onSelectionChangeRange={(range) => {
+            setSelectionRange(range);
+          }}
+          onFocus={() => onSelect(textBox.id)}
+          fontFamily={fontFamily}
+          fontSize={effectiveDisplayFontSize}
+          color={color}
+          letterSpacing={letterSpacing}
+          lineHeightMultiplier={lineHeightMultiplier}
+          paragraphSpacing={paragraphSpacing}
+          textAlign={textAlign}
+          indentLevel={indentLevel}
+          minHeight={computedMinHeight}
+          placeholder="텍스트 입력..."
+          placeholderTextColor="#94A3B8"
+          autoFocus={isSelected && text === ''}
+          accessibilityLabel="PDF 텍스트 상자 입력"
+          style={styles.textInput}
+        />
+      ) : (
+        <TextInput
+          style={[
+            styles.textInput,
+            {
+              fontSize: effectiveDisplayFontSize,
+              fontFamily: getEffectiveFontFamilyCss(fontFamily),
+              color,
+              lineHeight: computedLineHeight,
+              letterSpacing,
+              textAlign,
+              minHeight: computedMinHeight,
+              fontWeight: '500',
+              outlineStyle: 'none' as any,
+            },
+          ]}
+          value={text}
+          onChangeText={(val) => {
+            const nextSpans = spliceTextWithSpans(text, val, spans);
+            handleTextAndSpansChange(val, nextSpans);
+          }}
+          onSelectionChange={(e) => {
+            const sel = e.nativeEvent.selection;
+            setSelectionRange({
+              start: Math.min(sel.start, sel.end),
+              end: Math.max(sel.start, sel.end),
+              rect: null,
+            });
+          }}
+          onFocus={() => onSelect(textBox.id)}
+          placeholder="텍스트 입력..."
+          placeholderTextColor="#94A3B8"
+          multiline
+          autoFocus={isSelected && text === ''}
+        />
+      )}
     </View>
   );
 };
@@ -284,8 +630,8 @@ export const DraggableTextBox: React.FC<DraggableTextBoxProps> = ({
 const styles = StyleSheet.create({
   boxWrapper: {
     position: 'absolute',
-    minWidth: 140,
-    maxWidth: 420,
+    minWidth: 168,
+    maxWidth: 440,
     borderRadius: 8,
     padding: 6,
     zIndex: 40,
@@ -297,7 +643,7 @@ const styles = StyleSheet.create({
   },
   floatingControlsBar: {
     position: 'absolute',
-    top: -34,
+    top: -36,
     left: 0,
     flexDirection: 'row',
     alignItems: 'center',
@@ -315,6 +661,19 @@ const styles = StyleSheet.create({
     zIndex: 50,
     gap: 4,
   },
+  miniBarAnchor: {
+    position: 'absolute',
+    top: -76,
+    left: 0,
+    zIndex: 75,
+  },
+  fontPopoverAnchor: {
+    position: 'absolute',
+    top: '100%',
+    marginTop: 6,
+    left: 0,
+    zIndex: 85,
+  },
   dragHandle: {
     paddingHorizontal: 4,
     paddingVertical: 2,
@@ -331,6 +690,9 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  pillBtnActive: {
+    backgroundColor: '#DBEAFE',
   },
   pillBtnText: {
     fontSize: 11,
@@ -350,7 +712,7 @@ const styles = StyleSheet.create({
   },
   colorPopover: {
     position: 'absolute',
-    top: -68,
+    top: -70,
     left: 30,
     flexDirection: 'row',
     backgroundColor: '#FFFFFF',
@@ -374,9 +736,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   textInput: {
-    fontWeight: '500',
     padding: 2,
     margin: 0,
-    outlineStyle: 'none' as any,
   },
 });

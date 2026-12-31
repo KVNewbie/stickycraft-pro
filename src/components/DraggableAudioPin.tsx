@@ -18,12 +18,23 @@ import {
 } from 'lucide-react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { AudioNote } from '../types/note';
+import {
+  AudioPlaybackController,
+  createCrossPlatformAudioPlayer,
+  isValidPlayableAudioUri,
+} from '../utils/audioRecorder';
+
+function normalizePinPlaybackSpeed(rate?: number): 1.0 | 1.25 | 1.5 | 2.0 {
+  if (rate === 1.25 || rate === 1.5 || rate === 2.0) return rate;
+  return 1.0;
+}
 
 interface DraggableAudioPinProps {
   audio: AudioNote;
   containerWidth?: number;
   containerHeight?: number;
   onUpdatePosition: (id: string, x: number, y: number) => void;
+  onUpdateAudio?: (id: string, partial: Partial<AudioNote>) => void;
   onDelete: (id: string) => void;
   defaultExpanded?: boolean;
 }
@@ -52,6 +63,7 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
   containerWidth = 720,
   containerHeight = 1018,
   onUpdatePosition,
+  onUpdateAudio,
   onDelete,
   defaultExpanded = false,
 }) => {
@@ -66,11 +78,12 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(audio.duration || 10);
-  const [playbackSpeed, setPlaybackSpeed] = useState<1.0 | 1.25 | 1.5 | 2.0>(1.0);
+  const [playbackSpeed, setPlaybackSpeed] = useState<1.0 | 1.25 | 1.5 | 2.0>(() =>
+    normalizePinPlaybackSpeed(audio.playbackRate)
+  );
   const [isMuted, setIsMuted] = useState(false);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const isHtmlAudioSupported = useRef(false);
+  const playerRef = useRef<AudioPlaybackController | null>(null);
   const trackLayoutWidthRef = useRef<number>(140);
 
   const posRef = useRef(position);
@@ -91,84 +104,61 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
     }
   }, [audio.x, audio.y]);
 
-  // HTML5 Audio 초기화
+  // Web & Native(expo-av) 공용 오디오 초기화
   useEffect(() => {
-    if (Platform.OS === 'web' && audio.uri) {
-      const isValidRemoteUrl =
-        audio.uri.startsWith('http://') ||
-        audio.uri.startsWith('https://') ||
-        audio.uri.startsWith('data:audio') ||
-        audio.uri.startsWith('blob:');
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(audio.duration || 10);
 
-      if (isValidRemoteUrl) {
-        try {
-          const a = new Audio(audio.uri);
-          audioRef.current = a;
-          isHtmlAudioSupported.current = true;
-          a.playbackRate = playbackSpeed;
-          a.muted = isMuted;
-
-          a.onerror = () => {
-            isHtmlAudioSupported.current = false;
-          };
-
-          a.onloadedmetadata = () => {
-            if (a.duration && !isNaN(a.duration)) {
-              setDuration(Math.round(a.duration));
-            }
-          };
-
-          a.ontimeupdate = () => {
-            setCurrentTime(Math.round(a.currentTime));
-          };
-
-          a.onended = () => {
-            setIsPlaying(false);
-            setCurrentTime(0);
-          };
-
-          return () => {
-            a.pause();
-            a.src = '';
-          };
-        } catch (e) {
-          isHtmlAudioSupported.current = false;
-        }
-      }
+    if (playerRef.current) {
+      playerRef.current.dispose();
+      playerRef.current = null;
     }
+
+    if (!audio.uri || !isValidPlayableAudioUri(audio.uri)) {
+      return;
+    }
+
+    const controller = createCrossPlatformAudioPlayer(audio.uri, {
+      initialRate: playbackSpeed,
+      initialMuted: isMuted,
+      fallbackDurationSec: audio.duration || 10,
+      onDuration: (durSec) => {
+        setDuration(Math.max(1, Math.round(durSec)));
+      },
+      onProgress: (curSec) => {
+        setCurrentTime(Math.round(curSec));
+      },
+      onEnded: () => {
+        setIsPlaying(false);
+        setCurrentTime(0);
+      },
+      onError: () => {
+        setIsPlaying(false);
+      },
+    });
+    playerRef.current = controller;
+
+    return () => {
+      controller.dispose();
+      if (playerRef.current === controller) {
+        playerRef.current = null;
+      }
+    };
   }, [audio.uri]);
+
+  // 외부 audio.playbackRate 변경 동기화
+  useEffect(() => {
+    setPlaybackSpeed(normalizePinPlaybackSpeed(audio.playbackRate));
+  }, [audio.id, audio.playbackRate]);
 
   // 배속 및 음소거 변경 반영
   useEffect(() => {
-    if (audioRef.current && isHtmlAudioSupported.current) {
-      audioRef.current.playbackRate = playbackSpeed;
-      audioRef.current.muted = isMuted;
+    if (playerRef.current) {
+      void playerRef.current.setRate(playbackSpeed);
+      void playerRef.current.setMuted(isMuted);
     }
   }, [playbackSpeed, isMuted]);
-
-  // 재생 타이머 (실제 HTML5 오디오가 없거나 시뮬레이션일 때)
-  useEffect(() => {
-    let timer: any = null;
-
-    if (isPlaying) {
-      if (!audioRef.current || !isHtmlAudioSupported.current) {
-        const intervalMs = Math.round(1000 / playbackSpeed);
-        timer = setInterval(() => {
-          setCurrentTime((prev) => {
-            if (prev >= duration) {
-              setIsPlaying(false);
-              return 0;
-            }
-            return prev + 1;
-          });
-        }, intervalMs);
-      }
-    }
-
-    return () => {
-      if (timer) clearInterval(timer);
-    };
-  }, [isPlaying, duration, playbackSpeed]);
 
   const formatTime = (totalSec: number) => {
     const mins = Math.floor(totalSec / 60);
@@ -177,21 +167,18 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
   };
 
   const togglePlay = () => {
-    if (Platform.OS === 'web' && audioRef.current && isHtmlAudioSupported.current) {
-      if (isPlaying) {
-        audioRef.current.pause();
-        setIsPlaying(false);
-      } else {
-        audioRef.current
-          .play()
-          .then(() => setIsPlaying(true))
-          .catch(() => {
-            isHtmlAudioSupported.current = false;
-            setIsPlaying(true);
-          });
-      }
+    const controller = playerRef.current;
+    if (!controller) {
+      setIsPlaying(false);
+      return;
+    }
+    if (isPlaying) {
+      void controller.pause();
+      setIsPlaying(false);
     } else {
-      setIsPlaying(!isPlaying);
+      void controller.play().then((ok) => {
+        setIsPlaying(Boolean(ok));
+      });
     }
   };
 
@@ -199,8 +186,8 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
   const seekTo = (targetSec: number) => {
     const clamped = Math.max(0, Math.min(duration, Math.round(targetSec)));
     setCurrentTime(clamped);
-    if (audioRef.current && isHtmlAudioSupported.current) {
-      audioRef.current.currentTime = clamped;
+    if (playerRef.current) {
+      void playerRef.current.seekTo(clamped);
     }
   };
 
@@ -213,7 +200,9 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
   const cycleSpeed = () => {
     const speeds: Array<1.0 | 1.25 | 1.5 | 2.0> = [1.0, 1.25, 1.5, 2.0];
     const nextIdx = (speeds.indexOf(playbackSpeed) + 1) % speeds.length;
-    setPlaybackSpeed(speeds[nextIdx]);
+    const nextSpeed = speeds[nextIdx];
+    setPlaybackSpeed(nextSpeed);
+    onUpdateAudio?.(audio.id, { playbackRate: nextSpeed });
   };
 
   // 음소거 토글
@@ -348,11 +337,6 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
     window.addEventListener('mouseup', onMouseUp);
   };
 
-  const handleStampClick = (e: any) => {
-    e?.stopPropagation?.();
-    setIsExpanded(true);
-  };
-
   return (
     <View
       style={[
@@ -369,11 +353,15 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
         /* 1. 축소된 콤팩트 오디오 스탬프 / 핀 (Notewise & Noteshelf 스타일) */
         <TouchableOpacity
           activeOpacity={0.85}
-          onPress={() => setIsExpanded(true)}
+          onPress={(e: any) => {
+            e?.stopPropagation?.();
+            setIsExpanded(true);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={audio.title || '음성 메모 펼치기'}
           {...(Platform.OS === 'web'
             ? ({
                 onMouseDown: handleWebMouseDown,
-                onClick: handleStampClick,
               } as any)
             : panResponder.panHandlers)}
           style={[styles.collapsedStamp, isPlaying && styles.collapsedStampPlaying]}
@@ -424,7 +412,8 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
               <TouchableOpacity
                 style={styles.actionIconButton}
                 onPress={() => onDelete(audio.id)}
-                {...(Platform.OS === 'web' ? ({ onClick: () => onDelete(audio.id) } as any) : {})}
+                accessibilityRole="button"
+                accessibilityLabel="음성 메모 삭제"
                 hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
               >
                 <Trash2 size={13} color="#EF4444" />
@@ -432,7 +421,8 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
               <TouchableOpacity
                 style={styles.actionIconButton}
                 onPress={() => setIsExpanded(false)}
-                {...(Platform.OS === 'web' ? ({ onClick: () => setIsExpanded(false) } as any) : {})}
+                accessibilityRole="button"
+                accessibilityLabel="음성 플레이어 접기"
                 hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
               >
                 <X size={13} color="#64748B" />
@@ -445,7 +435,8 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
             <TouchableOpacity
               style={[styles.playBtn, isPlaying && styles.playBtnActive]}
               onPress={togglePlay}
-              {...(Platform.OS === 'web' ? ({ onClick: togglePlay } as any) : {})}
+              accessibilityRole="button"
+              accessibilityLabel={isPlaying ? '음성 일시정지' : '음성 재생'}
               activeOpacity={0.8}
             >
               {isPlaying ? (
@@ -462,7 +453,8 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
                 trackLayoutWidthRef.current = e.nativeEvent.layout.width;
               }}
               style={styles.waveformContainer}
-              {...(Platform.OS === 'web' ? ({ onClick: handleWaveformPress } as any) : {})}
+              accessibilityRole="button"
+              accessibilityLabel="음성 재생 위치 이동"
             >
               {waveformHeights.map((h, idx) => {
                 const progressRatio = duration > 0 ? currentTime / duration : 0;
@@ -487,7 +479,8 @@ export const DraggableAudioPin: React.FC<DraggableAudioPinProps> = ({
             <TouchableOpacity
               style={[styles.speedButton, playbackSpeed !== 1.0 && styles.speedButtonActive]}
               onPress={cycleSpeed}
-              {...(Platform.OS === 'web' ? ({ onClick: cycleSpeed } as any) : {})}
+              accessibilityRole="button"
+              accessibilityLabel={`재생 속도 ${playbackSpeed}배`}
               activeOpacity={0.7}
             >
               <Text style={[styles.speedButtonText, playbackSpeed !== 1.0 && styles.speedButtonTextActive]}>

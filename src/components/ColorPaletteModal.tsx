@@ -10,6 +10,7 @@ import {
   Platform,
 } from 'react-native';
 import { Palette, Check, X, Pipette, Sparkles } from 'lucide-react-native';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface ColorPaletteModalProps {
   visible: boolean;
@@ -104,6 +105,8 @@ export const ColorPaletteModal: React.FC<ColorPaletteModalProps> = ({
 }) => {
   const [customHex, setCustomHex] = useState(currentColor);
 
+  useWebEscapeKey(visible, onClose);
+
   const handleApplyColor = (color: string) => {
     onSelectColor(color);
     onUpdateSlotColor(activeSlotIndex, color);
@@ -121,14 +124,26 @@ export const ColorPaletteModal: React.FC<ColorPaletteModalProps> = ({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <TouchableOpacity style={styles.overlay} activeOpacity={1} onPress={onClose}>
-        <TouchableOpacity style={styles.card} activeOpacity={1} onPress={(e) => e.stopPropagation()}>
+        <TouchableOpacity
+          style={styles.card}
+          accessibilityViewIsModal
+          role="dialog"
+          aria-modal={true}
+          activeOpacity={1}
+          onPress={(e) => e.stopPropagation()}
+        >
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.headerTitleRow}>
               <Palette size={18} color="#2563eb" />
               <Text style={styles.title}>전문가 색상 팔레트 스튜디오</Text>
             </View>
-            <TouchableOpacity style={styles.closeBtn} onPress={onClose}>
+            <TouchableOpacity
+              style={styles.closeBtn}
+              onPress={onClose}
+              accessibilityRole="button"
+              accessibilityLabel="색상 팔레트 닫기"
+            >
               <X size={16} color="#64748b" />
             </TouchableOpacity>
           </View>

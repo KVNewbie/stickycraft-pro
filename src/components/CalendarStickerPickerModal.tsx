@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -8,13 +8,92 @@ import {
   TextInput,
   ScrollView,
 } from 'react-native';
-import { X, Sparkles, Trash2, Check } from 'lucide-react-native';
+import { X, Sparkles, Trash2, Check, Repeat } from 'lucide-react-native';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
+import { localDateString } from '../utils/localDate';
+
+export type AnniversaryRepeat = 'none' | 'yearly' | 'monthly';
+
+export const STORAGE_KEY_ANNIVERSARY_REPEATS = '@stickycraft_calendar_anniversary_repeats_v1';
+
+export function computeNextAnniversaryOccurrence(
+  anchorDateStr: string,
+  repeat: AnniversaryRepeat,
+  referenceDateStr: string = localDateString()
+): string | null {
+  if (repeat === 'none') return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(anchorDateStr)) return null;
+  const [ay, am, ad] = anchorDateStr.split('-').map(Number);
+  if (!ay || !am || !ad) return null;
+
+  const minTarget = referenceDateStr > anchorDateStr ? referenceDateStr : anchorDateStr;
+  const [ry, rm] = minTarget.split('-').map(Number);
+
+  if (repeat === 'yearly') {
+    const buildYearCandidate = (yr: number) => {
+      const lastDay = new Date(yr, am, 0).getDate();
+      const day = Math.min(ad, lastDay);
+      return `${yr}-${String(am).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    };
+    let candidate = buildYearCandidate(ry);
+    if (candidate <= anchorDateStr || candidate < minTarget) {
+      candidate = buildYearCandidate(Math.max(ry, ay) + (candidate <= anchorDateStr ? 1 : candidate < minTarget ? 1 : 0));
+    }
+    if (candidate <= anchorDateStr) {
+      candidate = buildYearCandidate(ay + 1);
+    }
+    return candidate;
+  }
+
+  // monthly
+  const buildMonthCandidate = (yr: number, mo: number) => {
+    const d = new Date(yr, mo - 1, 1);
+    const ty = d.getFullYear();
+    const tm = d.getMonth() + 1;
+    const lastDay = new Date(ty, tm, 0).getDate();
+    const day = Math.min(ad, lastDay);
+    return `${ty}-${String(tm).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  };
+  let offset = 0;
+  while (offset < 24) {
+    const candidate = buildMonthCandidate(ry, rm + offset);
+    if (candidate > anchorDateStr && candidate >= minTarget) {
+      return candidate;
+    }
+    offset++;
+  }
+  return buildMonthCandidate(ay, am + 1);
+}
+
+export function doesAnniversaryOccurOnDate(
+  anchorDateStr: string,
+  repeat: AnniversaryRepeat | undefined,
+  targetDateStr: string
+): boolean {
+  if (!repeat || repeat === 'none') return anchorDateStr === targetDateStr;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(anchorDateStr) || !/^\d{4}-\d{2}-\d{2}$/.test(targetDateStr)) {
+    return false;
+  }
+  if (targetDateStr < anchorDateStr) return false;
+  if (targetDateStr === anchorDateStr) return true;
+
+  const [, am, ad] = anchorDateStr.split('-').map(Number);
+  const [ty, tm, td] = targetDateStr.split('-').map(Number);
+  const lastDayInTargetMonth = new Date(ty, tm, 0).getDate();
+
+  if (repeat === 'yearly') {
+    return tm === am && td === Math.min(ad, lastDayInTargetMonth);
+  }
+  return td === Math.min(ad, lastDayInTargetMonth);
+}
 
 interface CalendarStickerPickerModalProps {
   visible: boolean;
   dateStr: string; // YYYY-MM-DD
   currentSticker?: { emoji: string; label?: string };
+  currentRepeat?: AnniversaryRepeat;
   onSave: (sticker?: { emoji: string; label?: string }) => void;
+  onSaveRepeat?: (repeat: AnniversaryRepeat) => void;
   onClose: () => void;
 }
 
@@ -41,46 +120,80 @@ export const CalendarStickerPickerModal: React.FC<CalendarStickerPickerModalProp
   visible,
   dateStr,
   currentSticker,
+  currentRepeat = 'none',
   onSave,
+  onSaveRepeat,
   onClose,
 }) => {
   const [selectedEmoji, setSelectedEmoji] = useState(currentSticker?.emoji || '🎂');
   const [label, setLabel] = useState(currentSticker?.label || '');
+  const [repeatMode, setRepeatMode] = useState<AnniversaryRepeat>(currentRepeat || 'none');
+
+  useEffect(() => {
+    if (visible) {
+      setSelectedEmoji(currentSticker?.emoji || '🎂');
+      setLabel(currentSticker?.label || '');
+      setRepeatMode(currentRepeat || 'none');
+    }
+  }, [visible, dateStr, currentSticker?.emoji, currentSticker?.label, currentRepeat]);
+
+  const nextOccurrenceDate = useMemo(
+    () => computeNextAnniversaryOccurrence(dateStr, repeatMode),
+    [dateStr, repeatMode]
+  );
+
+  useWebEscapeKey(visible, onClose);
 
   if (!visible) return null;
 
   const handleSave = () => {
     onSave({ emoji: selectedEmoji, label: label.trim() || undefined });
+    onSaveRepeat?.(repeatMode);
     onClose();
   };
 
   const handleRemove = () => {
     onSave(undefined);
+    onSaveRepeat?.('none');
     onClose();
   };
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <TouchableOpacity style={styles.overlay} activeOpacity={1} onPress={onClose}>
-        <TouchableOpacity style={styles.dialogCard} activeOpacity={1} onPress={(e) => e.stopPropagation()}>
+        <TouchableOpacity
+          style={styles.dialogCard}
+          accessibilityViewIsModal
+          role="dialog"
+          aria-modal={true}
+          activeOpacity={1}
+          onPress={(e) => e.stopPropagation()}
+        >
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.headerTitleWrap}>
               <Sparkles size={18} color="#D97706" />
-              <Text style={styles.title}>달력 기념일 & 아이콘 설정</Text>
+              <Text style={styles.title}>달력 기념일 & 스티커 설정</Text>
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="달력 스티커 닫기"
+            >
               <X size={18} color="#64748B" />
             </TouchableOpacity>
           </View>
 
-          <Text style={styles.dateLabel}>선택 날짜: {dateStr}</Text>
+          <Text style={styles.dateLabel}>
+            선택 날짜: {dateStr} · 일정/알림 시간과는 별개의 기념일 스티커입니다.
+          </Text>
 
           {/* Current Selection Preview & Label Input */}
           <View style={styles.previewBox}>
             <Text style={styles.previewEmoji}>{selectedEmoji}</Text>
             <View style={styles.inputWrap}>
-              <Text style={styles.inputGuide}>기념일 / 일정 이름 (선택):</Text>
+              <Text style={styles.inputGuide}>기념일 / 스티커 이름 (선택):</Text>
               <TextInput
                 style={styles.labelInput}
                 placeholder="예: 생일, 결혼기념일, 마감일, 월급날"
@@ -90,6 +203,49 @@ export const CalendarStickerPickerModal: React.FC<CalendarStickerPickerModalProp
                 maxLength={20}
               />
             </View>
+          </View>
+
+          {/* Recurring Anniversary Selector */}
+          <View style={styles.repeatSection}>
+            <View style={styles.repeatHeaderRow}>
+              <Repeat size={13} color="#B45309" />
+              <Text style={styles.repeatSectionLabel}>반복 기념일 설정</Text>
+            </View>
+            <View style={styles.repeatOptionsRow}>
+              {(
+                [
+                  { id: 'none', label: '반복 안 함' },
+                  { id: 'yearly', label: '매년 반복' },
+                  { id: 'monthly', label: '매월 반복' },
+                ] as const
+              ).map((opt) => {
+                const isSelected = repeatMode === opt.id;
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    style={[styles.repeatChip, isSelected && styles.repeatChipActive]}
+                    onPress={() => setRepeatMode(opt.id)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`기념일 ${opt.label}`}
+                    accessibilityState={{ selected: isSelected }}
+                  >
+                    <Text
+                      style={[
+                        styles.repeatChipText,
+                        isSelected && styles.repeatChipTextActive,
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            {nextOccurrenceDate && (
+              <Text style={styles.nextOccurrenceText}>
+                🔁 다음 반복 일정: {nextOccurrenceDate}
+              </Text>
+            )}
           </View>
 
           {/* Emoji Collections */}
@@ -118,13 +274,23 @@ export const CalendarStickerPickerModal: React.FC<CalendarStickerPickerModalProp
           {/* Footer Actions */}
           <View style={styles.footer}>
             {currentSticker ? (
-              <TouchableOpacity style={styles.removeBtn} onPress={handleRemove}>
+              <TouchableOpacity
+                style={styles.removeBtn}
+                onPress={handleRemove}
+                accessibilityRole="button"
+                accessibilityLabel="아이콘 삭제"
+              >
                 <Trash2 size={16} color="#DC2626" />
                 <Text style={styles.removeBtnText}>아이콘 삭제</Text>
               </TouchableOpacity>
             ) : <View />}
 
-            <TouchableOpacity style={styles.saveBtn} onPress={handleSave}>
+            <TouchableOpacity
+              style={styles.saveBtn}
+              onPress={handleSave}
+              accessibilityRole="button"
+              accessibilityLabel="아이콘 저장"
+            >
               <Check size={16} color="#FFFFFF" />
               <Text style={styles.saveBtnText}>아이콘 저장</Text>
             </TouchableOpacity>
@@ -228,6 +394,55 @@ const styles = StyleSheet.create({
   emojiScroll: {
     maxHeight: 220,
     marginBottom: 16,
+  },
+  repeatSection: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 12,
+    gap: 6,
+  },
+  repeatHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  repeatSectionLabel: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#92400E',
+  },
+  repeatOptionsRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  repeatChip: {
+    flex: 1,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    alignItems: 'center',
+  },
+  repeatChipActive: {
+    backgroundColor: '#D97706',
+    borderColor: '#B45309',
+  },
+  repeatChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#92400E',
+  },
+  repeatChipTextActive: {
+    color: '#FFFFFF',
+  },
+  nextOccurrenceText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#B45309',
   },
   categorySection: {
     marginBottom: 14,

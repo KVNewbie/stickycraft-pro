@@ -11,6 +11,9 @@ import { Bell, Clock, Check, RotateCcw, FileText } from 'lucide-react-native';
 import { Note } from '../types/note';
 import { NOTE_COLORS } from '../constants/colors';
 import { alarmSound } from '../utils/alarmSound';
+import { useNoteStore } from '../store/useNoteStore';
+import { getEffectiveLockState } from '../utils/pdfSourceLink';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface AlarmAlertModalProps {
   note: Note | null;
@@ -25,6 +28,13 @@ export const AlarmAlertModal: React.FC<AlarmAlertModalProps> = ({
   onSnooze,
   onOpenNote,
 }) => {
+  const allNotes = useNoteStore((s) => s.notes);
+
+  useWebEscapeKey(Boolean(note), () => {
+    alarmSound.stopRinging();
+    onDismiss();
+  });
+
   useEffect(() => {
     if (note) {
       alarmSound.startRinging();
@@ -39,6 +49,7 @@ export const AlarmAlertModal: React.FC<AlarmAlertModalProps> = ({
   if (!note) return null;
 
   const colorCfg = NOTE_COLORS[note.color] || NOTE_COLORS.yellow;
+  const lockState = getEffectiveLockState(allNotes, note);
 
   const handleDismiss = () => {
     alarmSound.stopRinging();
@@ -58,7 +69,7 @@ export const AlarmAlertModal: React.FC<AlarmAlertModalProps> = ({
   return (
     <Modal visible={true} transparent animationType="fade" onRequestClose={handleDismiss}>
       <View style={styles.overlay}>
-        <View style={styles.dialogCard}>
+        <View style={styles.dialogCard} accessibilityViewIsModal role="dialog" aria-modal={true}>
           {/* Header with pulsing alarm badge */}
           <View style={styles.badgeWrap}>
             <View style={styles.bellCircle}>
@@ -79,11 +90,17 @@ export const AlarmAlertModal: React.FC<AlarmAlertModalProps> = ({
             ]}
           >
             <Text style={[styles.noteTitle, { color: colorCfg.text }]} numberOfLines={1}>
-              {note.title || '제목 없는 메모'}
+              {lockState.isProtected
+                ? lockState.reason === 'source_pdf'
+                  ? '🔒 잠긴 PDF에서 발췌된 메모'
+                  : '🔒 비밀번호로 보호된 메모'
+                : note.title || '제목 없는 메모'}
             </Text>
             <Text style={[styles.noteSnippet, { color: colorCfg.text }]} numberOfLines={3}>
-              {note.isLocked
-                ? '🔒 비밀번호로 보호된 메모입니다.'
+              {lockState.isProtected
+                ? lockState.reason === 'source_pdf'
+                  ? '🔒 잠긴 PDF에서 발췌된 메모입니다.'
+                  : '🔒 비밀번호로 보호된 메모입니다.'
                 : note.content || (note.checklist ? note.checklist.map((c) => `• ${c.text}`).join('\n') : '내용 없음')}
             </Text>
           </View>

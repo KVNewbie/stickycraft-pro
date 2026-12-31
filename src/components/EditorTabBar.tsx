@@ -12,6 +12,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import { useNoteStore } from '../store/useNoteStore';
 import { EditorTab } from '../types/note';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface EditorTabBarProps {
   onPasteSnippet?: () => void;
@@ -29,6 +30,8 @@ export const EditorTabBar: React.FC<EditorTabBarProps> = ({ onPasteSnippet }) =>
 
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useWebEscapeKey(isAddMenuOpen, () => setIsAddMenuOpen(false));
 
   const handleCreateNoteTab = () => {
     setIsAddMenuOpen(false);
@@ -179,7 +182,7 @@ export const EditorTabBar: React.FC<EditorTabBarProps> = ({ onPasteSnippet }) =>
           activeOpacity={1}
           onPress={() => setIsAddMenuOpen(false)}
         >
-          <View style={styles.addDropdownCard}>
+          <View style={styles.addDropdownCard} accessibilityViewIsModal role="dialog" aria-modal={true}>
             <Text style={styles.dropdownHeaderTitle}>새 탭 열기</Text>
             <TouchableOpacity
               style={styles.dropdownItem}

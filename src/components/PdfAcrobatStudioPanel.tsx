@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -32,19 +32,95 @@ import {
   Image as ImageIcon,
   CheckSquare,
   Square,
+  Lock,
+  AlertCircle,
+  FileDown,
 } from 'lucide-react-native';
+import { UI_MESSAGES } from '../constants/uiMessages';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
-import { Note, PdfDocumentMeta, PdfPageData, PaperTemplate } from '../types/note';
+import { Note, PdfDocumentMeta, PdfOutlineItem, PdfPageData, PaperTemplate } from '../types/note';
 import { SAMPLE_DOCUMENTS } from '../constants/sampleDocuments';
 import {
   base64ToUint8Array,
   createPdfPagesFromImages,
+  getPdfPlatformCapabilities,
   PdfInputSource,
+  PdfPasswordError,
   renderRealPdfFile,
+  RenderRealPdfOptions,
 } from '../utils/pdfEngine';
+import { getOcrPlatformSupportStatus } from '../utils/pdfOcrEngine';
+import { PdfPasswordModal } from './PdfPasswordModal';
 
 export type PdfWorkspaceTab = 'annotate' | 'organize' | 'merge' | 'split';
+
+export interface NativePdfPickResult {
+  status: 'selected' | 'canceled' | 'error';
+  files: Array<{ name: string; bytes: Uint8Array }>;
+  errorMessage?: string;
+}
+
+/**
+ * 모바일(iOS / Android) 기기 파일 선택기에서 하나 또는 여러 개의 .pdf 파일을 선택하고
+ * 사용자 취소(canceled)와 읽기 오류(error)를 구분해 반환합니다.
+ */
+export async function pickNativePdfFilesWithStatus(
+  multiple = false
+): Promise<NativePdfPickResult> {
+  let res: Awaited<ReturnType<typeof DocumentPicker.getDocumentAsync>>;
+  try {
+    res = await DocumentPicker.getDocumentAsync({
+      type: 'application/pdf',
+      multiple,
+      copyToCacheDirectory: true,
+    });
+  } catch (err) {
+    console.warn('Native PDF picker open error:', err);
+    return {
+      status: 'error',
+      files: [],
+      errorMessage:
+        err instanceof Error && err.message
+          ? `파일 선택기를 열지 못했습니다: ${err.message}`
+          : '기기 파일 선택기를 열지 못했습니다. 저장 공간 권한을 확인해 주세요.',
+    };
+  }
+  if (res.canceled || !res.assets || res.assets.length === 0) {
+    return { status: 'canceled', files: [] };
+  }
+  try {
+    const results: Array<{ name: string; bytes: Uint8Array }> = [];
+    for (const asset of res.assets) {
+      const base64 = await FileSystem.readAsStringAsync(asset.uri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      const bytes = base64ToUint8Array(base64);
+      if (bytes.length === 0) {
+        return {
+          status: 'error',
+          files: [],
+          errorMessage: `선택한 파일("${asset.name || 'PDF'}")이 비어 있거나 읽을 수 없습니다.`,
+        };
+      }
+      results.push({
+        name: asset.name || '모바일_문서.pdf',
+        bytes,
+      });
+    }
+    return { status: 'selected', files: results };
+  } catch (err) {
+    console.warn('Native PDF read error:', err);
+    return {
+      status: 'error',
+      files: [],
+      errorMessage:
+        err instanceof Error && err.message
+          ? `선택한 PDF 파일을 읽지 못했습니다: ${err.message}`
+          : '선택한 PDF 파일을 읽지 못했습니다. 파일 권한이나 손상 여부를 확인해 주세요.',
+    };
+  }
+}
 
 /**
  * 모바일(iOS / Android) 기기 파일 선택기에서 하나 또는 여러 개의 .pdf 파일을 선택해 바이너리로 읽어옵니다.
@@ -52,28 +128,21 @@ export type PdfWorkspaceTab = 'annotate' | 'organize' | 'merge' | 'split';
 export async function pickNativePdfFiles(
   multiple = false
 ): Promise<Array<{ name: string; bytes: Uint8Array }>> {
-  try {
-    const res = await DocumentPicker.getDocumentAsync({
-      type: 'application/pdf',
-      multiple,
-      copyToCacheDirectory: true,
-    });
-    if (res.canceled || !res.assets || res.assets.length === 0) return [];
-    const results: Array<{ name: string; bytes: Uint8Array }> = [];
-    for (const asset of res.assets) {
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      results.push({
-        name: asset.name || '모바일_문서.pdf',
-        bytes: base64ToUint8Array(base64),
-      });
-    }
-    return results;
-  } catch (err) {
-    console.warn('Native PDF picker error:', err);
-    return [];
+  const result = await pickNativePdfFilesWithStatus(multiple);
+  return result.files;
+}
+
+function formatPdfLoadErrorMessage(err: unknown): string {
+  if (err instanceof PdfPasswordError) {
+    return err.incorrectPassword
+      ? '비밀번호가 올바르지 않습니다. 선택한 파일은 유지되니 다시 입력해 주세요.'
+      : err.message || '암호로 보호된 PDF입니다. 비밀번호를 입력해 주세요.';
   }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/invalid pdf|header|%pdf|corrupt|malformed|xref|eof|손상|지원하지 않/i.test(msg)) {
+    return `손상되었거나 지원하지 않는 PDF 형식입니다. (${msg})`;
+  }
+  return msg || UI_MESSAGES.PDF_OPEN_INVALID;
 }
 
 /**
@@ -82,22 +151,29 @@ export async function pickNativePdfFiles(
  */
 export async function parseUploadedPdfFile(
   file: PdfInputSource,
-  onProgress?: (current: number, total: number) => void
+  onProgressOrOptions?: ((current: number, total: number) => void) | RenderRealPdfOptions,
+  maybeOptions?: RenderRealPdfOptions
 ): Promise<{
   fileName: string;
   pages: PdfPageData[];
   meta: PdfDocumentMeta;
   usedRealRenderer: boolean;
   sourceDocId: string;
+  fallbackReason?: string;
+  isScannedPdf?: boolean;
+  outline?: PdfOutlineItem[];
 }> {
   const fileName = file.name || '업로드_문서.pdf';
-  const rendered = await renderRealPdfFile(file, onProgress);
+  const rendered = await renderRealPdfFile(file, onProgressOrOptions, maybeOptions);
   return {
     fileName,
     pages: rendered.pages,
     meta: rendered.meta,
     usedRealRenderer: rendered.usedRealRenderer,
     sourceDocId: rendered.sourceDocId,
+    fallbackReason: rendered.fallbackReason,
+    isScannedPdf: rendered.isScannedPdf,
+    outline: rendered.outline,
   };
 }
 
@@ -152,17 +228,126 @@ export function extractPdfPagesFromNote(note: Note): PdfPageData[] {
   ];
 }
 
+export interface MergedSourceSummaryItem {
+  fileName: string;
+  pageCount: number;
+  startPage: number;
+  endPage: number;
+}
+
 interface PdfOpenLauncherProps {
   existingPdfNotes: Note[];
   onOpenUploadedPdf: (
     fileName: string,
     pages: PdfPageData[],
     initialTab: PdfWorkspaceTab,
-    meta?: PdfDocumentMeta
+    meta?: PdfDocumentMeta,
+    extra?: {
+      usedRealRenderer?: boolean;
+      fallbackReason?: string;
+      isScannedPdf?: boolean;
+      outline?: PdfOutlineItem[];
+      mergedSources?: MergedSourceSummaryItem[];
+    }
   ) => void;
   onCreateBlankPdf: (title: string, pageCount: number, template: PaperTemplate, initialTab: PdfWorkspaceTab) => void;
   onSelectExistingNote: (note: Note, initialTab: PdfWorkspaceTab) => void;
   onCancel: () => void;
+}
+
+/**
+ * 업로드된 1개 이상의 파싱된 PDF 문서(페이지·목차·메타)를 페이지 오프셋과 계층 목차를 보존해 통합합니다.
+ */
+function combineParsedPdfDocuments(
+  parsedList: Array<{
+    fileName: string;
+    pages: PdfPageData[];
+    meta?: PdfDocumentMeta;
+    usedRealRenderer?: boolean;
+    fallbackReason?: string;
+    isScannedPdf?: boolean;
+    outline?: PdfOutlineItem[];
+  }>,
+  options?: { forceBatchRoots?: boolean }
+) {
+  let combinedPages: PdfPageData[] = [];
+  const combinedOutline: PdfOutlineItem[] = [];
+  const mergedSources: MergedSourceSummaryItem[] = [];
+  let primaryMeta: PdfDocumentMeta | undefined;
+  let allUsedReal = true;
+  let firstFallbackReason: string | undefined;
+  let detectedScanned = false;
+
+  const useBatchRoots = Boolean(options?.forceBatchRoots) || parsedList.length > 1;
+
+  for (let i = 0; i < parsedList.length; i++) {
+    const parsed = parsedList[i];
+    const pageOffset = combinedPages.length;
+    if (i === 0) primaryMeta = parsed.meta;
+    if (parsed.usedRealRenderer === false) allUsedReal = false;
+    if (parsed.fallbackReason && !firstFallbackReason) {
+      firstFallbackReason = parsed.fallbackReason;
+    }
+    if (parsed.isScannedPdf) detectedScanned = true;
+
+    const cleanDocName = (parsed.fileName || `문서_${i + 1}`).replace(/\.pdf$/i, '');
+    mergedSources.push({
+      fileName: parsed.fileName || `문서_${i + 1}.pdf`,
+      pageCount: parsed.pages.length,
+      startPage: pageOffset + 1,
+      endPage: pageOffset + parsed.pages.length,
+    });
+    if (useBatchRoots) {
+      combinedOutline.push({
+        id: `batch_file_root_${Date.now()}_${i}`,
+        title: `📑 ${cleanDocName}`,
+        pageNumber: pageOffset + 1,
+        level: 0,
+      });
+      if (Array.isArray(parsed.outline)) {
+        for (const item of parsed.outline) {
+          combinedOutline.push({
+            ...item,
+            id: `batch_sub_${i}_${item.id}`,
+            pageNumber: pageOffset + Math.max(1, item.pageNumber || 1),
+            level: Math.min(4, (item.level || 0) + 1),
+          });
+        }
+      }
+    } else if (Array.isArray(parsed.outline)) {
+      combinedOutline.push(...parsed.outline);
+    }
+
+    combinedPages = [
+      ...combinedPages,
+      ...parsed.pages.map((p) => ({
+        ...p,
+        sourcePdfName: p.sourcePdfName || parsed.fileName || `문서_${i + 1}.pdf`,
+      })),
+    ];
+  }
+
+  const reindexedPages = combinedPages.map((p, idx) => ({
+    ...p,
+    pageNumber: idx + 1,
+  }));
+  const firstFileName = parsedList[0]?.fileName || '업로드_문서.pdf';
+  const primaryName =
+    parsedList.length > 1
+      ? `${firstFileName.replace(/\.pdf$/i, '')}_외_${parsedList.length - 1}건_병합.pdf`
+      : firstFileName;
+
+  return {
+    primaryName,
+    pages: reindexedPages,
+    rawPages: combinedPages,
+    outline: combinedOutline,
+    mergedSources,
+    meta: primaryMeta,
+    usedRealRenderer: allUsedReal,
+    fallbackReason: firstFallbackReason,
+    isScannedPdf: detectedScanned,
+  };
 }
 
 /**
@@ -182,8 +367,79 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
   const [newPdfTemplate, setNewPdfTemplate] = useState<PaperTemplate>('blank');
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [loadingProgressText, setLoadingProgressText] = useState('');
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [launcherPwdPrompt, setLauncherPwdPrompt] = useState<{
+    files: PdfInputSource[];
+    index: number;
+    parsedPrefix: Array<Awaited<ReturnType<typeof parseUploadedPdfFile>>>;
+    incorrect: boolean;
+    errorMessage?: string;
+  } | null>(null);
+
+  const processLauncherPdfQueue = async (
+    files: PdfInputSource[],
+    startIndex = 0,
+    parsedPrefix: Array<Awaited<ReturnType<typeof parseUploadedPdfFile>>> = [],
+    passwordForCurrent?: string
+  ) => {
+    setIsLoadingFile(true);
+    setLoadingProgressText('페이지 준비 중 · 1쪽부터 먼저 열고 있습니다...');
+    const parsedList = [...parsedPrefix];
+    try {
+      for (let i = startIndex; i < files.length; i++) {
+        const currentFile = files[i];
+        try {
+          const parsed = await parseUploadedPdfFile(
+            currentFile,
+            (cur, tot) => {
+              setLoadingProgressText(
+                cur <= 1
+                  ? `페이지 준비 중 · 1쪽 우선 렌더링 (총 ${tot}쪽)`
+                  : `페이지 준비 중 · (${cur}/${tot}) · 검색 준비는 열기 후 이어서 진행`
+              );
+            },
+            {
+              throwOnPassword: true,
+              ...(i === startIndex && passwordForCurrent !== undefined
+                ? { password: passwordForCurrent }
+                : {}),
+            }
+          );
+          parsedList.push(parsed);
+        } catch (err) {
+          if (err instanceof PdfPasswordError) {
+            setLauncherPwdPrompt({
+              files,
+              index: i,
+              parsedPrefix: parsedList,
+              incorrect: err.incorrectPassword,
+              errorMessage: formatPdfLoadErrorMessage(err),
+            });
+            return;
+          }
+          throw err;
+        }
+      }
+      setLauncherPwdPrompt(null);
+      const combined = combineParsedPdfDocuments(parsedList);
+      onOpenUploadedPdf(combined.primaryName, combined.pages, selectedActionTab, combined.meta, {
+        usedRealRenderer: combined.usedRealRenderer,
+        fallbackReason: combined.fallbackReason,
+        isScannedPdf: combined.isScannedPdf,
+        outline: combined.outline,
+        mergedSources: combined.mergedSources,
+      });
+    } catch (err) {
+      setLauncherPwdPrompt(null);
+      setUploadError(formatPdfLoadErrorMessage(err));
+    } finally {
+      setIsLoadingFile(false);
+      setLoadingProgressText('');
+    }
+  };
 
   const handleTriggerFileUpload = async () => {
+    setUploadError(null);
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
       const input = document.createElement('input');
       input.type = 'file';
@@ -192,60 +448,25 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
       input.onchange = async (e: any) => {
         const files: FileList | undefined = e.target?.files;
         if (!files || files.length === 0) return;
-        setIsLoadingFile(true);
-        setLoadingProgressText('PDF 원본 렌더링 준비 중...');
-        try {
-          let combinedPages: PdfPageData[] = [];
-          let primaryName = files[0].name;
-          let primaryMeta: PdfDocumentMeta | undefined;
-          for (let i = 0; i < files.length; i++) {
-            const parsed = await parseUploadedPdfFile(files[i], (cur, tot) => {
-              setLoadingProgressText(`PDF 원본 페이지 렌더링 중... (${cur}/${tot})`);
-            });
-            if (i === 0) primaryMeta = parsed.meta;
-            combinedPages = [...combinedPages, ...parsed.pages];
-          }
-          const reindexed = combinedPages.map((p, idx) => ({
-            ...p,
-            pageNumber: idx + 1,
-          }));
-          if (files.length > 1) {
-            primaryName = `${files[0].name.replace(/\.pdf$/i, '')}_외_${files.length - 1}건_병합.pdf`;
-          }
-          onOpenUploadedPdf(primaryName, reindexed, selectedActionTab, primaryMeta);
-        } finally {
-          setIsLoadingFile(false);
-          setLoadingProgressText('');
-        }
+        await processLauncherPdfQueue(Array.from(files));
       };
       input.click();
       return;
     }
 
-    // 모바일(iOS / Android): 기기 파일 선택기로 실제 .pdf 파일을 열어 원본 보존 및 로드
+    // 모바일(iOS / Android): 기기 파일 선택기로 실제 .pdf 파일을 열어 취소 vs 읽기 오류를 구분 처리
     setIsLoadingFile(true);
     setLoadingProgressText('기기에서 PDF 파일을 불러오는 중...');
     try {
-      const picked = await pickNativePdfFiles(selectedActionTab === 'merge');
-      if (picked.length === 0) return;
-      let combinedPages: PdfPageData[] = [];
-      let primaryName = picked[0].name;
-      let primaryMeta: PdfDocumentMeta | undefined;
-      for (let i = 0; i < picked.length; i++) {
-        const parsed = await parseUploadedPdfFile(picked[i], (cur, tot) => {
-          setLoadingProgressText(`PDF 분석 중... (${cur}/${tot})`);
-        });
-        if (i === 0) primaryMeta = parsed.meta;
-        combinedPages = [...combinedPages, ...parsed.pages];
+      const picked = await pickNativePdfFilesWithStatus(selectedActionTab === 'merge');
+      if (picked.status === 'canceled') return;
+      if (picked.status === 'error') {
+        setUploadError(picked.errorMessage || UI_MESSAGES.PDF_OPEN_INVALID);
+        return;
       }
-      const reindexed = combinedPages.map((p, idx) => ({
-        ...p,
-        pageNumber: idx + 1,
-      }));
-      if (picked.length > 1) {
-        primaryName = `${picked[0].name.replace(/\.pdf$/i, '')}_외_${picked.length - 1}건_병합.pdf`;
-      }
-      onOpenUploadedPdf(primaryName, reindexed, selectedActionTab, primaryMeta);
+      await processLauncherPdfQueue(picked.files);
+    } catch (err) {
+      setUploadError(formatPdfLoadErrorMessage(err));
     } finally {
       setIsLoadingFile(false);
       setLoadingProgressText('');
@@ -253,6 +474,7 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
   };
 
   const handleTriggerImagesToPdf = () => {
+    setUploadError(null);
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
       const input = document.createElement('input');
       input.type = 'file';
@@ -262,19 +484,27 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
         const files: FileList | undefined = e.target?.files;
         if (!files || files.length === 0) return;
         setIsLoadingFile(true);
-        setLoadingProgressText(`이미지 ${files.length}장을 A4 PDF로 변환 중...`);
+        setLoadingProgressText(`이미지 ${files.length}장을 PDF로 변환 중...`);
         try {
           const pages = await createPdfPagesFromImages(Array.from(files));
           const base = files[0].name.replace(/\.[^.]+$/, '') || '이미지문서';
           const docName =
             files.length > 1 ? `${base}_외_${files.length - 1}장.pdf` : `${base}.pdf`;
           onOpenUploadedPdf(docName, pages, selectedActionTab);
+        } catch (err) {
+          setUploadError(
+            err instanceof Error && err.message
+              ? err.message
+              : '이미지를 PDF로 변환하지 못했습니다.'
+          );
         } finally {
           setIsLoadingFile(false);
           setLoadingProgressText('');
         }
       };
       input.click();
+    } else {
+      setUploadError('이미지 여러 장을 PDF로 변환하는 기능은 웹 브라우저에서 지원됩니다.');
     }
   };
 
@@ -380,6 +610,65 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
 
         {/* STEP 2: PDF 파일 불러오기 또는 새 빈 PDF 생성 */}
         <Text style={styles.stepHeading}>2. 문서 열기 또는 새로 만들기</Text>
+        {uploadError ? (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              backgroundColor: '#FEF2F2',
+              borderWidth: 1,
+              borderColor: '#FECACA',
+              borderRadius: 12,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              marginBottom: 10,
+            }}
+            accessibilityRole="alert"
+          >
+            <AlertCircle size={16} color="#DC2626" />
+            <Text style={{ flex: 1, fontSize: 12.5, fontWeight: '600', color: '#991B1B' }}>
+              {uploadError}
+            </Text>
+            <TouchableOpacity
+              onPress={() => setUploadError(null)}
+              accessibilityRole="button"
+              accessibilityLabel="오류 닫기"
+            >
+              <X size={15} color="#991B1B" />
+            </TouchableOpacity>
+          </View>
+        ) : null}
+        {(() => {
+          const pdfCap = getPdfPlatformCapabilities();
+          const ocrCap = getOcrPlatformSupportStatus();
+          if (pdfCap.supportsOriginalPageRaster && ocrCap.supported) return null;
+          return (
+            <View
+              style={{
+                backgroundColor: '#FFFBEB',
+                borderWidth: 1,
+                borderColor: '#FDE68A',
+                borderRadius: 12,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                marginBottom: 10,
+                gap: 4,
+              }}
+              accessibilityRole="text"
+            >
+              <Text style={{ fontSize: 12, fontWeight: '800', color: '#92400E' }}>
+                📱 현재 기기({Platform.OS}) PDF · OCR 지원 범위
+              </Text>
+              <Text style={{ fontSize: 11.5, color: '#78350F', lineHeight: 16 }}>
+                • {pdfCap.summaryLabel}
+              </Text>
+              <Text style={{ fontSize: 11, color: '#92400E', lineHeight: 16 }}>
+                • {pdfCap.prePickNotice} ({ocrCap.summary})
+              </Text>
+            </View>
+          );
+        })()}
         <View style={styles.sourceCardsRow}>
           {/* 내 기기에서 PDF 파일 열기 / 이미지 → PDF */}
           <View style={styles.uploadDropCard}>
@@ -393,13 +682,15 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
               </View>
               <Text style={styles.uploadCardTitle}>
                 {isLoadingFile
-                  ? loadingProgressText || 'PDF 문서 분석 및 불러오는 중...'
+                  ? loadingProgressText || '페이지 준비 중 · 1쪽부터 먼저 여는 중...'
                   : selectedActionTab === 'merge'
                   ? '내 PC/기기에서 병합할 PDF 파일 선택 (다중 선택 가능)'
                   : '내 PC/기기에서 PDF 파일 불러오기 (.pdf)'}
               </Text>
               <Text style={styles.uploadCardSub}>
-                실제 PDF 원본 레이아웃·표·이미지를 고화질 렌더링하고 텍스트 검색까지 자동 지원합니다.
+                {isLoadingFile
+                  ? '페이지 준비 중(1쪽 우선 표시)과 검색 준비 중(백그라운드 인덱싱)을 분리해 빠르게 엽니다.'
+                  : getPdfPlatformCapabilities().prePickNotice}
               </Text>
               <View style={styles.uploadPrimaryBtn}>
                 <FolderPlus size={16} color="#FFFFFF" />
@@ -409,16 +700,25 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
 
             <View style={styles.uploadOrDivider} />
 
-            <TouchableOpacity
-              style={styles.uploadImagesBtn}
-              onPress={handleTriggerImagesToPdf}
-              activeOpacity={0.85}
-            >
-              <ImageIcon size={15} color="#7C3AED" />
-              <Text style={styles.uploadImagesBtnText}>
-                🖼️ 이미지 여러 장(.png/.jpg)으로 새 PDF 만들기
-              </Text>
-            </TouchableOpacity>
+            {(() => {
+              const supportsImgsToPdf = getPdfPlatformCapabilities().supportsImagesToPdf;
+              return (
+                <TouchableOpacity
+                  style={[styles.uploadImagesBtn, !supportsImgsToPdf && { opacity: 0.55 }]}
+                  onPress={handleTriggerImagesToPdf}
+                  disabled={!supportsImgsToPdf}
+                  activeOpacity={0.85}
+                  accessibilityState={{ disabled: !supportsImgsToPdf }}
+                >
+                  <ImageIcon size={15} color="#7C3AED" />
+                  <Text style={styles.uploadImagesBtnText}>
+                    {supportsImgsToPdf
+                      ? '🖼️ 이미지 여러 장(.png/.jpg)으로 새 PDF 만들기'
+                      : '🖼️ 이미지 → PDF 변환 (웹 브라우저 전용)'}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })()}
           </View>
 
           {/* 새 빈 PDF 문서 생성 */}
@@ -526,15 +826,26 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
                     onPress={() => onSelectExistingNote(n, selectedActionTab)}
                   >
                     <View style={styles.existingPdfIcon}>
-                      <FileText size={18} color="#2563EB" />
+                      {n.isLocked ? (
+                        <Lock size={17} color="#EF4444" />
+                      ) : (
+                        <FileText size={18} color="#2563EB" />
+                      )}
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.existingPdfTitle} numberOfLines={1}>
-                        {n.title || n.pdfName || 'PDF 문서'}
+                        {n.isLocked ? `🔒 ${n.title || n.pdfName || '잠긴 PDF 문서'}` : n.title || n.pdfName || 'PDF 문서'}
                       </Text>
                       <Text style={styles.existingPdfMeta}>
-                        총 {pageCnt}페이지 • 필기 {(n.strokes || []).length}개 •{' '}
-                        {new Date(n.updatedAt).toLocaleDateString('ko-KR')}
+                        {n.isLocked
+                          ? `잠긴 문서 · PIN 확인 후 열기`
+                          : `총 ${pageCnt}페이지${
+                              n.lastReadPage && n.lastReadPage > 1
+                                ? ` • 마지막 읽은 쪽 P.${Math.min(pageCnt, n.lastReadPage)}`
+                                : ''
+                            } • 필기 ${(n.strokes || []).length}개 • ${new Date(
+                              n.updatedAt
+                            ).toLocaleDateString('ko-KR')}`}
                       </Text>
                     </View>
                     <View style={styles.existingOpenPill}>
@@ -549,6 +860,27 @@ export const PdfOpenLauncherView: React.FC<PdfOpenLauncherProps> = ({
           </View>
         )}
       </ScrollView>
+      <PdfPasswordModal
+        visible={Boolean(launcherPwdPrompt)}
+        fileName={launcherPwdPrompt?.files[launcherPwdPrompt.index]?.name || ''}
+        isIncorrectPassword={Boolean(launcherPwdPrompt?.incorrect)}
+        isLoading={isLoadingFile}
+        errorMessage={launcherPwdPrompt?.errorMessage}
+        onSubmit={(pwd) => {
+          if (!launcherPwdPrompt) return;
+          void processLauncherPdfQueue(
+            launcherPwdPrompt.files,
+            launcherPwdPrompt.index,
+            launcherPwdPrompt.parsedPrefix,
+            pwd
+          );
+        }}
+        onCancel={() => setLauncherPwdPrompt(null)}
+        onPickAnotherFile={() => {
+          setLauncherPwdPrompt(null);
+          void handleTriggerFileUpload();
+        }}
+      />
     </View>
   );
 };
@@ -573,6 +905,7 @@ interface PdfAcrobatStudioPanelProps {
   strokeCountsByPage: Record<number, number>;
   allNotes: Note[];
   currentNoteId?: string;
+  mergedSources?: MergedSourceSummaryItem[] | null;
   onSelectPageAndAnnotate: (pageNum: number) => void;
   onMovePage: (fromPageNum: number, toPageNum: number) => void;
   onRotatePage: (pageNum: number) => void;
@@ -584,12 +917,21 @@ interface PdfAcrobatStudioPanelProps {
     sourceNote: Note | null,
     position: 'append' | 'prepend' | 'after_current',
     customInsertIndex?: number,
-    selectedSourcePageNums?: number[]
+    selectedSourcePageNums?: number[],
+    incomingOutline?: PdfOutlineItem[]
   ) => void;
   onSplitPages: (selectedPageNums: number[], removeOriginalPages: boolean, newDocTitle: string) => void;
+  onDownloadSplitPdf?: (selectedPageNums: number[], newDocTitle: string) => void;
+  onDownloadMergedPdf?: () => void;
+  onSwitchToOrganize?: () => void;
   onBatchRotatePages?: (pageNums: number[]) => void;
   onBatchDeletePages?: (pageNums: number[]) => void;
-  onSplitEveryNPages?: (chunkSize: number, baseTitle: string) => void;
+  onSplitEveryNPages?: (chunkSize: number, baseTitle: string, customTitles?: string[]) => void;
+  onCreateMergedPdfNote?: (
+    newPages: PdfPageData[],
+    newDocTitle: string,
+    outline?: PdfOutlineItem[]
+  ) => void;
 }
 
 /**
@@ -604,6 +946,7 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
   strokeCountsByPage,
   allNotes,
   currentNoteId,
+  mergedSources,
   onSelectPageAndAnnotate,
   onMovePage,
   onRotatePage,
@@ -612,18 +955,37 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
   onInsertBlankPageAfter,
   onMergePages,
   onSplitPages,
+  onDownloadSplitPdf,
+  onDownloadMergedPdf,
+  onSwitchToOrganize,
   onBatchRotatePages,
   onBatchDeletePages,
   onSplitEveryNPages,
+  onCreateMergedPdfNote,
 }) => {
   // 병합(Merge) 상태
-  const [mergePosition, setMergePosition] = useState<'append' | 'prepend' | 'after_current'>('append');
+  const [mergePosition, setMergePosition] = useState<'append' | 'prepend' | 'after_current' | 'custom'>('append');
+  const [mergeCustomTargetInput, setMergeCustomTargetInput] = useState<string>(String(currentPage || 1));
+  const [mergeOutputMode, setMergeOutputMode] = useState<'insert' | 'new_pdf'>('insert');
+  const [mergeNewTitle, setMergeNewTitle] = useState<string>(
+    `${title.replace(/\.pdf$/i, '') || '문서'}_병합본.pdf`
+  );
   const [isMergeLoading, setIsMergeLoading] = useState(false);
+  const [studioError, setStudioError] = useState<string | null>(null);
+  const [studioPwdPrompt, setStudioPwdPrompt] = useState<{
+    kind: 'external_tray' | 'merge';
+    files: PdfInputSource[];
+    index: number;
+    parsedPrefix: Array<Awaited<ReturnType<typeof parseUploadedPdfFile>>>;
+    incorrect: boolean;
+    errorMessage?: string;
+  } | null>(null);
   const [expandedMergeNoteId, setExpandedMergeNoteId] = useState<string | null>(null);
   const [selectedMergePageMap, setSelectedMergePageMap] = useState<Record<string, number[]>>({});
 
   // 페이지 구성(Organize) 다중 선택 & 썸네일 크기 상태
   const [orgSelected, setOrgSelected] = useState<number[]>([]);
+  useEffect(() => setOrgSelected([]), [pdfPages.length]);
   const [thumbSize, setThumbSize] = useState<'sm' | 'md' | 'lg'>('md');
   const thumbCardWidth = thumbSize === 'sm' ? 170 : thumbSize === 'lg' ? 310 : 235;
   const thumbSheetHeight = thumbSize === 'sm' ? 120 : thumbSize === 'lg' ? 300 : 170;
@@ -637,6 +999,7 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
   const [uploadedExternalDoc, setUploadedExternalDoc] = useState<{
     title: string;
     pages: PdfPageData[];
+    outline?: PdfOutlineItem[];
   } | null>(null);
   const [externalSelectedPages, setExternalSelectedPages] = useState<number[]>([]);
   const [externalInsertTargetIdx, setExternalInsertTargetIdx] = useState<number>(pdfPages.length);
@@ -647,6 +1010,7 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
     page: PdfPageData;
     pageNumber: number;
     sourceNote: Note | null;
+    outline?: PdfOutlineItem[];
   } | null>(null);
   const [dragOverPageNum, setDragOverPageNum] = useState<number | null>(null);
 
@@ -695,8 +1059,44 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
     onMergePages(clip.pages, clip.sourceNote, 'append', insertIdx, clip.sourcePageNums);
   };
 
+  const loadExternalSourceIntoTrayFile = async (file: PdfInputSource, password?: string) => {
+    setIsMergeLoading(true);
+    setStudioError(null);
+    try {
+      const parsed = await parseUploadedPdfFile(file, {
+        throwOnPassword: true,
+        ...(password !== undefined ? { password } : {}),
+      });
+      setStudioPwdPrompt(null);
+      setUploadedExternalDoc({
+        title: parsed.fileName,
+        pages: parsed.pages,
+        outline: parsed.outline,
+      });
+      setExternalSourceNoteId('__uploaded__');
+      setExternalSelectedPages(parsed.pages.map((_, idx) => idx + 1));
+    } catch (err) {
+      if (err instanceof PdfPasswordError) {
+        setStudioPwdPrompt({
+          kind: 'external_tray',
+          files: [file],
+          index: 0,
+          parsedPrefix: [],
+          incorrect: err.incorrectPassword,
+          errorMessage: formatPdfLoadErrorMessage(err),
+        });
+      } else {
+        setStudioPwdPrompt(null);
+        setStudioError(formatPdfLoadErrorMessage(err));
+      }
+    } finally {
+      setIsMergeLoading(false);
+    }
+  };
+
   // 외부 로컬 .pdf 파일을 트레이로 불러와 원하는 페이지만 골라 넣기
   const handleLoadExternalPdfIntoTray = async () => {
+    setStudioError(null);
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
       const input = document.createElement('input');
       input.type = 'file';
@@ -704,37 +1104,19 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
       input.onchange = async (e: any) => {
         const file: File | undefined = e.target?.files?.[0];
         if (!file) return;
-        setIsMergeLoading(true);
-        try {
-          const parsed = await parseUploadedPdfFile(file);
-          setUploadedExternalDoc({
-            title: parsed.fileName,
-            pages: parsed.pages,
-          });
-          setExternalSourceNoteId('__uploaded__');
-          setExternalSelectedPages(parsed.pages.map((_, idx) => idx + 1));
-        } finally {
-          setIsMergeLoading(false);
-        }
+        await loadExternalSourceIntoTrayFile(file);
       };
       input.click();
       return;
     }
 
-    setIsMergeLoading(true);
-    try {
-      const picked = await pickNativePdfFiles(false);
-      if (picked.length === 0) return;
-      const parsed = await parseUploadedPdfFile(picked[0]);
-      setUploadedExternalDoc({
-        title: parsed.fileName,
-        pages: parsed.pages,
-      });
-      setExternalSourceNoteId('__uploaded__');
-      setExternalSelectedPages(parsed.pages.map((_, idx) => idx + 1));
-    } finally {
-      setIsMergeLoading(false);
+    const picked = await pickNativePdfFilesWithStatus(false);
+    if (picked.status === 'canceled') return;
+    if (picked.status === 'error') {
+      setStudioError(picked.errorMessage || UI_MESSAGES.PDF_OPEN_INVALID);
+      return;
     }
+    await loadExternalSourceIntoTrayFile(picked.files[0]);
   };
 
   // 드래그 앤 드롭 완료 처리 (내부 페이지 순서 이동 또는 다른 PDF 페이지 원하는 슬롯에 삽입)
@@ -746,7 +1128,8 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
         draggingExternalPage.sourceNote,
         'append',
         Math.max(0, targetPageNum - 1),
-        [draggingExternalPage.pageNumber]
+        [draggingExternalPage.pageNumber],
+        draggingExternalPage.outline
       );
       setDraggingExternalPage(null);
       setDragOverPageNum(null);
@@ -765,11 +1148,17 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
   const [splitChunkInput, setSplitChunkInput] = useState<string>('');
   const [selectedSplitPages, setSelectedSplitPages] = useState<number[]>([1]);
   const [splitRangeInput, setSplitRangeInput] = useState('1');
+  const [splitRangeError, setSplitRangeError] = useState<string | null>(null);
   const [splitNewTitle, setSplitNewTitle] = useState(
     `${title.replace(/\.pdf$/i, '')}_분할추출.pdf`
   );
+  const [splitBatchBaseTitle, setSplitBatchBaseTitle] = useState(
+    title.replace(/\.pdf$/i, '') || '분할문서'
+  );
+  const [splitChunkTitleOverrides, setSplitChunkTitleOverrides] = useState<Record<number, string>>({});
 
   const toggleSplitPage = (pNum: number) => {
+    setSplitRangeError(null);
     setSelectedSplitPages((prev) => {
       const next = prev.includes(pNum)
         ? prev.filter((p) => p !== pNum)
@@ -781,31 +1170,151 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
 
   const applyRangeString = (rangeStr: string) => {
     setSplitRangeInput(rangeStr);
+    const trimmedAll = rangeStr.trim();
+    if (!trimmedAll) {
+      setSelectedSplitPages([]);
+      setSplitRangeError(`추출할 페이지 범위를 입력해 주세요 (예: 1-${Math.min(3, Math.max(1, pdfPages.length))}).`);
+      return;
+    }
     const matched = new Set<number>();
+    const invalidTokens: string[] = [];
     const parts = rangeStr.split(',');
     for (const raw of parts) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
-      if (trimmed.includes('-')) {
+      if (/^\d+\s*-\s*\d+$/.test(trimmed)) {
         const [s, e] = trimmed.split('-').map((n) => parseInt(n.trim(), 10));
-        if (!isNaN(s) && !isNaN(e)) {
-          const start = Math.max(1, Math.min(s, e));
-          const end = Math.min(pdfPages.length, Math.max(s, e));
-          for (let i = start; i <= end; i++) matched.add(i);
+        if (s < 1 || e < 1 || s > pdfPages.length || e > pdfPages.length) {
+          invalidTokens.push(`${trimmed} (전체 ${pdfPages.length}쪽 초과)`);
+          continue;
+        }
+        const start = Math.min(s, e);
+        const end = Math.max(s, e);
+        for (let i = start; i <= end; i++) matched.add(i);
+      } else if (/^\d+$/.test(trimmed)) {
+        const num = parseInt(trimmed, 10);
+        if (num >= 1 && num <= pdfPages.length) {
+          matched.add(num);
+        } else {
+          invalidTokens.push(`${trimmed} (전체 ${pdfPages.length}쪽 범위 밖)`);
         }
       } else {
-        const num = parseInt(trimmed, 10);
-        if (!isNaN(num) && num >= 1 && num <= pdfPages.length) {
-          matched.add(num);
-        }
+        invalidTokens.push(trimmed);
       }
     }
-    if (matched.size > 0) {
-      setSelectedSplitPages(Array.from(matched).sort((a, b) => a - b));
+    setSelectedSplitPages(Array.from(matched).sort((a, b) => a - b));
+    if (invalidTokens.length > 0) {
+      setSplitRangeError(`잘못된 범위: ${invalidTokens.join(', ')}`);
+    } else if (matched.size === 0) {
+      setSplitRangeError(`1~${pdfPages.length}쪽 사이의 유효한 페이지 번호가 없습니다.`);
+    } else {
+      setSplitRangeError(null);
+    }
+  };
+
+  const resolveMergeInsertOptions = (): {
+    position: 'append' | 'prepend' | 'after_current';
+    customInsertIndex?: number;
+  } => {
+    if (mergePosition === 'custom') {
+      const parsed = Math.max(0, Math.min(pdfPages.length, parseInt(mergeCustomTargetInput || '0', 10) || 0));
+      return { position: 'append', customInsertIndex: parsed };
+    }
+    return { position: mergePosition };
+  };
+
+  const dispatchMergeOrCreateNew = (
+    incomingPages: PdfPageData[],
+    sourceNote: Note | null,
+    selectedSourcePageNums?: number[],
+    incomingOutline?: PdfOutlineItem[]
+  ) => {
+    if (incomingPages.length === 0) return;
+    if (mergeOutputMode === 'new_pdf' && onCreateMergedPdfNote) {
+      const opts = resolveMergeInsertOptions();
+      const basePages = pdfPages.map((p) => ({
+        ...p,
+        sourcePdfName: p.sourcePdfName || title,
+      }));
+      let insertAt = basePages.length;
+      if (typeof opts.customInsertIndex === 'number') {
+        insertAt = Math.max(0, Math.min(basePages.length, opts.customInsertIndex));
+      } else if (opts.position === 'prepend') {
+        insertAt = 0;
+      } else if (opts.position === 'after_current') {
+        insertAt = Math.max(1, Math.min(basePages.length, currentPage || 1));
+      }
+      const nextPages = [
+        ...basePages.slice(0, insertAt),
+        ...incomingPages,
+        ...basePages.slice(insertAt),
+      ].map((p, idx) => ({ ...p, pageNumber: idx + 1 }));
+      const cleanTitle = (mergeNewTitle || '').trim() || `${title.replace(/\.pdf$/i, '')}_병합본.pdf`;
+      const finalTitle = cleanTitle.toLowerCase().endsWith('.pdf') ? cleanTitle : `${cleanTitle}.pdf`;
+      onCreateMergedPdfNote(nextPages, finalTitle, incomingOutline);
+      return;
+    }
+    const opts = resolveMergeInsertOptions();
+    onMergePages(
+      incomingPages,
+      sourceNote,
+      opts.position,
+      opts.customInsertIndex,
+      selectedSourcePageNums,
+      incomingOutline
+    );
+  };
+
+  const processStudioMergeQueue = async (
+    files: PdfInputSource[],
+    startIndex = 0,
+    parsedPrefix: Array<Awaited<ReturnType<typeof parseUploadedPdfFile>>> = [],
+    passwordForCurrent?: string
+  ) => {
+    setIsMergeLoading(true);
+    setStudioError(null);
+    const parsedList = [...parsedPrefix];
+    try {
+      for (let i = startIndex; i < files.length; i++) {
+        const currentFile = files[i];
+        try {
+          const parsed = await parseUploadedPdfFile(currentFile, {
+            throwOnPassword: true,
+            ...(i === startIndex && passwordForCurrent !== undefined
+              ? { password: passwordForCurrent }
+              : {}),
+          });
+          parsedList.push(parsed);
+        } catch (err) {
+          if (err instanceof PdfPasswordError) {
+            setStudioPwdPrompt({
+              kind: 'merge',
+              files,
+              index: i,
+              parsedPrefix: parsedList,
+              incorrect: err.incorrectPassword,
+              errorMessage: formatPdfLoadErrorMessage(err),
+            });
+            return;
+          }
+          throw err;
+        }
+      }
+      setStudioPwdPrompt(null);
+      const combined = combineParsedPdfDocuments(parsedList);
+      if (combined.rawPages.length > 0) {
+        dispatchMergeOrCreateNew(combined.rawPages, null, undefined, combined.outline);
+      }
+    } catch (err) {
+      setStudioPwdPrompt(null);
+      setStudioError(formatPdfLoadErrorMessage(err));
+    } finally {
+      setIsMergeLoading(false);
     }
   };
 
   const handleUploadPdfToMerge = async () => {
+    setStudioError(null);
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
       const input = document.createElement('input');
       input.type = 'file';
@@ -814,42 +1323,24 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
       input.onchange = async (e: any) => {
         const files: FileList | undefined = e.target?.files;
         if (!files || files.length === 0) return;
-        setIsMergeLoading(true);
-        try {
-          let incoming: PdfPageData[] = [];
-          for (let i = 0; i < files.length; i++) {
-            const parsed = await parseUploadedPdfFile(files[i]);
-            incoming = [...incoming, ...parsed.pages];
-          }
-          if (incoming.length > 0) {
-            onMergePages(incoming, null, mergePosition);
-          }
-        } finally {
-          setIsMergeLoading(false);
-        }
+        await processStudioMergeQueue(Array.from(files));
       };
       input.click();
       return;
     }
 
-    setIsMergeLoading(true);
-    try {
-      const picked = await pickNativePdfFiles(true);
-      if (picked.length === 0) return;
-      let incoming: PdfPageData[] = [];
-      for (const item of picked) {
-        const parsed = await parseUploadedPdfFile(item);
-        incoming = [...incoming, ...parsed.pages];
-      }
-      if (incoming.length > 0) {
-        onMergePages(incoming, null, mergePosition);
-      }
-    } finally {
-      setIsMergeLoading(false);
+    const picked = await pickNativePdfFilesWithStatus(true);
+    if (picked.status === 'canceled') return;
+    if (picked.status === 'error') {
+      setStudioError(picked.errorMessage || UI_MESSAGES.PDF_OPEN_INVALID);
+      return;
     }
+    await processStudioMergeQueue(picked.files);
   };
 
-  const mergeableNotes = allNotes.filter((n) => !n.isDeleted && n.id !== currentNoteId);
+  const mergeableNotes = allNotes.filter(
+    (n) => !n.isDeleted && !n.isLocked && n.id !== currentNoteId
+  );
 
   const activeExternalNote =
     externalSourceNoteId && externalSourceNoteId !== '__uploaded__'
@@ -862,6 +1353,11 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
       : activeExternalNote
       ? extractPdfPagesFromNote(activeExternalNote)
       : [];
+
+  const activeExternalOutline: PdfOutlineItem[] | undefined =
+    externalSourceNoteId === '__uploaded__' && uploadedExternalDoc
+      ? uploadedExternalDoc.outline
+      : activeExternalNote?.pdfOutline;
 
   const activeExternalTitle =
     externalSourceNoteId === '__uploaded__' && uploadedExternalDoc
@@ -906,7 +1402,70 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
   );
 
   return (
+    <View style={{ flex: 1 }}>
     <ScrollView style={styles.studioScroll} contentContainerStyle={styles.studioContent}>
+      {/* 상단 고정 복귀 바: 페이지 구성 / 병합 / 분할에서 1탭으로 필기 화면 복귀 */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          marginBottom: 10,
+        }}
+      >
+        <TouchableOpacity
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderRadius: 10,
+            backgroundColor: '#FFFFFF',
+            borderWidth: 1,
+            borderColor: '#CBD5E1',
+          }}
+          onPress={() => onSelectPageAndAnnotate(currentPage)}
+          accessibilityRole="button"
+          accessibilityLabel="필기 및 읽기 화면으로 돌아가기"
+        >
+          <ArrowLeft size={15} color="#1E293B" />
+          <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#1E293B' }}>
+            필기 화면으로 돌아가기 (P.{currentPage})
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {studioError ? (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            backgroundColor: '#FEF2F2',
+            borderWidth: 1,
+            borderColor: '#FECACA',
+            borderRadius: 12,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            marginBottom: 12,
+          }}
+          accessibilityRole="alert"
+        >
+          <AlertCircle size={16} color="#DC2626" />
+          <Text style={{ flex: 1, fontSize: 12.5, fontWeight: '600', color: '#991B1B' }}>
+            {studioError}
+          </Text>
+          <TouchableOpacity
+            onPress={() => setStudioError(null)}
+            accessibilityRole="button"
+            accessibilityLabel="병합 오류 닫기"
+          >
+            <X size={15} color="#991B1B" />
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {/* 1. 페이지 구성 (Organize Pages) 모드 */}
       {mode === 'organize' && (
         <View style={styles.studioSection}>
@@ -1041,11 +1600,11 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                 (orgSelected.length === 0 || orgSelected.length >= pdfPages.length) &&
                   styles.batchDisabled,
               ]}
+              accessibilityRole="button"
               disabled={orgSelected.length === 0 || orgSelected.length >= pdfPages.length}
               onPress={() => {
                 if (onBatchDeletePages) onBatchDeletePages(orgSelected);
                 else [...orgSelected].sort((a, b) => b - a).forEach((p) => onDeletePage(p));
-                setOrgSelected([]);
               }}
             >
               <Trash2 size={13} color="#DC2626" />
@@ -1232,7 +1791,8 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                             activeExternalNote,
                             'append',
                             Math.min(pdfPages.length, externalInsertTargetIdx),
-                            sorted
+                            sorted,
+                            activeExternalOutline
                           );
                         }
                       }}
@@ -1266,6 +1826,7 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                                   },
                                   pageNumber: epNum,
                                   sourceNote: activeExternalNote,
+                                  outline: activeExternalOutline,
                                 });
                               },
                               onDragEnd: () => {
@@ -1328,7 +1889,8 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                                 activeExternalNote,
                                 'append',
                                 Math.min(pdfPages.length, externalInsertTargetIdx),
-                                [epNum]
+                                [epNum],
+                                activeExternalOutline
                               )
                             }
                           >
@@ -1448,6 +2010,9 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                   <View style={styles.orgPagePreview}>
                     <View style={styles.orgPageTopRow}>
                       <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel={`${pNum}쪽 선택`}
+                        aria-pressed={isChecked}
                         onPress={() => toggleOrgSelect(pNum)}
                         hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                         style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
@@ -1592,12 +2157,171 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
       )}
 
       {/* 2. PDF 병합 (Combine / Merge PDF) 모드 */}
-      {mode === 'merge' && (
+      {mode === 'merge' && (() => {
+        const effectiveMergedSources: MergedSourceSummaryItem[] =
+          mergedSources && mergedSources.length > 0
+            ? mergedSources
+            : (() => {
+                const runs: MergedSourceSummaryItem[] = [];
+                for (let i = 0; i < pdfPages.length; i++) {
+                  const srcName = pdfPages[i]?.sourcePdfName || title || '문서.pdf';
+                  const pageNum = i + 1;
+                  const prev = runs[runs.length - 1];
+                  if (prev && prev.fileName === srcName) {
+                    prev.pageCount += 1;
+                    prev.endPage = pageNum;
+                  } else {
+                    runs.push({ fileName: srcName, pageCount: 1, startPage: pageNum, endPage: pageNum });
+                  }
+                }
+                return runs;
+              })();
+        const hasCompletedMultiMerge = effectiveMergedSources.length >= 2;
+
+        return (
         <View style={styles.studioSection}>
+          {hasCompletedMultiMerge && (
+            <View
+              style={{
+                backgroundColor: '#ECFDF5',
+                borderWidth: 1.5,
+                borderColor: '#86EFAC',
+                borderRadius: 14,
+                padding: 14,
+                gap: 10,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <View style={{ flex: 1, minWidth: 200 }}>
+                  <Text style={{ fontSize: 14, fontWeight: '800', color: '#065F46' }}>
+                    ✓ PDF 병합 결과: {effectiveMergedSources.length}개 파일 · 총 {pdfPages.length}쪽
+                  </Text>
+                  <Text style={{ fontSize: 12, color: '#047857', marginTop: 2 }} numberOfLines={1}>
+                    저장 파일명: {title}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel="병합 결과 열기"
+                    onPress={() => onSelectPageAndAnnotate(1)}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      backgroundColor: '#059669',
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 8,
+                    }}
+                  >
+                    <Edit3 size={14} color="#FFFFFF" />
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>
+                      결과 열기 (1쪽)
+                    </Text>
+                  </TouchableOpacity>
+                  {onDownloadMergedPdf && (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel="병합된 PDF 저장"
+                      onPress={onDownloadMergedPdf}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        backgroundColor: '#2563EB',
+                        paddingHorizontal: 12,
+                        paddingVertical: 8,
+                        borderRadius: 8,
+                      }}
+                    >
+                      <FileDown size={14} color="#FFFFFF" />
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>
+                        병합 PDF 저장
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                  {onSwitchToOrganize && (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel="병합 페이지 순서 구성"
+                      onPress={onSwitchToOrganize}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        backgroundColor: '#FFFFFF',
+                        borderWidth: 1,
+                        borderColor: '#A7F3D0',
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 8,
+                      }}
+                    >
+                      <LayoutGrid size={14} color="#047857" />
+                      <Text style={{ fontSize: 12, fontWeight: '700', color: '#047857' }}>
+                        순서·편집
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#065F46' }}>
+                  병합된 파일 순서 및 쪽 범위
+                </Text>
+                {effectiveMergedSources.map((src, sIdx) => (
+                  <View
+                    key={`${src.fileName}_${sIdx}`}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      backgroundColor: '#FFFFFF',
+                      borderWidth: 1,
+                      borderColor: '#A7F3D0',
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={{ flex: 1, fontSize: 12, fontWeight: '700', color: '#0F172A' }} numberOfLines={1}>
+                      {sIdx + 1}. {src.fileName}
+                    </Text>
+                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#047857' }}>
+                      {src.pageCount}쪽 (P.{src.startPage}~{src.endPage})
+                    </Text>
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel={`${src.fileName} 시작 페이지 P.${src.startPage} 보기`}
+                      onPress={() => onSelectPageAndAnnotate(src.startPage)}
+                      style={{
+                        backgroundColor: '#EFF6FF',
+                        borderWidth: 1,
+                        borderColor: '#BFDBFE',
+                        borderRadius: 6,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#1D4ED8' }}>
+                        P.{src.startPage} 보기
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            </View>
+          )}
+
           <View style={[styles.studioBanner, { backgroundColor: '#F3E8FF', borderColor: '#DDD6FE' }]}>
             <View style={{ flex: 1 }}>
               <Text style={[styles.studioBannerTitle, { color: '#5B21B6' }]}>
-                📑 Adobe 스타일 PDF 병합 & 특정 페이지 골라 넣기 (현재 {pdfPages.length}페이지)
+                {hasCompletedMultiMerge
+                  ? `➕ 다른 PDF 문서 추가 병합 (현재 ${pdfPages.length}페이지)`
+                  : `📑 Adobe 스타일 PDF 병합 & 특정 페이지 골라 넣기 (현재 ${pdfPages.length}페이지)`}
               </Text>
               <Text style={[styles.studioBannerDesc, { color: '#6D28D9' }]}>
                 다른 PDF 전체를 병합하거나 [페이지 골라서 넣기]를 눌러 원하는 페이지만 복사해 가져온 뒤, 페이지 구성 탭에서 드래그로 위치를 조정할 수 있습니다.
@@ -1605,7 +2329,47 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
             </View>
           </View>
 
-          {/* 병합 삽입 위치 선택 */}
+          {/* 병합 결과 저장 방식 + 삽입 위치 선택 */}
+          <View style={styles.mergePositionBar}>
+            <Text style={styles.mergePosLabel}>저장 방식:</Text>
+            {(
+              [
+                { id: 'insert', label: '현재 문서에 삽입' },
+                ...(onCreateMergedPdfNote
+                  ? ([{ id: 'new_pdf', label: '새 PDF 만들기 (원본 보존)' }] as const)
+                  : []),
+              ] as const
+            ).map((opt) => (
+              <TouchableOpacity
+                key={opt.id}
+                style={[
+                  styles.mergePosChip,
+                  mergeOutputMode === opt.id && styles.mergePosChipActive,
+                ]}
+                onPress={() => setMergeOutputMode(opt.id)}
+              >
+                <Text
+                  style={[
+                    styles.mergePosChipText,
+                    mergeOutputMode === opt.id && styles.mergePosChipTextActive,
+                  ]}
+                >
+                  {opt.label}
+                </Text>
+              </TouchableOpacity>
+            ))}
+            {mergeOutputMode === 'new_pdf' && (
+              <TextInput
+                style={[styles.titleInput, { minWidth: 200, paddingVertical: 6 }]}
+                value={mergeNewTitle}
+                onChangeText={setMergeNewTitle}
+                placeholder="새 병합 PDF 제목.pdf"
+                placeholderTextColor="#94A3B8"
+                accessibilityLabel="새 병합 PDF 파일 이름"
+              />
+            )}
+          </View>
+
           <View style={styles.mergePositionBar}>
             <Text style={styles.mergePosLabel}>병합할 페이지 삽입 위치:</Text>
             {(
@@ -1613,6 +2377,7 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                 { id: 'append', label: `맨 뒤에 이어 붙이기 (P.${pdfPages.length} 뒤)` },
                 { id: 'after_current', label: `현재 페이지(P.${currentPage}) 뒤에 삽입` },
                 { id: 'prepend', label: '맨 앞(P.1 앞)에 삽입' },
+                { id: 'custom', label: '특정 쪽 뒤 지정' },
               ] as const
             ).map((pos) => (
               <TouchableOpacity
@@ -1633,7 +2398,45 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                 </Text>
               </TouchableOpacity>
             ))}
+            {mergePosition === 'custom' && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#5B21B6' }}>P.</Text>
+                <TextInput
+                  style={[styles.titleInput, { width: 64, paddingVertical: 5, textAlign: 'center' }]}
+                  value={mergeCustomTargetInput}
+                  onChangeText={(v) => setMergeCustomTargetInput(v.replace(/[^0-9]/g, ''))}
+                  keyboardType="numeric"
+                  placeholder={String(currentPage)}
+                  accessibilityLabel="병합 삽입 기준 페이지 번호"
+                />
+                <Text style={{ fontSize: 12, color: '#6D28D9' }}>뒤(0=맨 앞)</Text>
+              </View>
+            )}
           </View>
+
+          {studioError && (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                backgroundColor: '#FEF2F2',
+                borderWidth: 1,
+                borderColor: '#FECACA',
+                borderRadius: 10,
+                padding: 10,
+              }}
+              accessibilityRole="alert"
+            >
+              <AlertCircle size={15} color="#DC2626" />
+              <Text style={{ flex: 1, fontSize: 12, fontWeight: '600', color: '#991B1B' }}>
+                {studioError}
+              </Text>
+              <TouchableOpacity onPress={() => setStudioError(null)}>
+                <X size={14} color="#991B1B" />
+              </TouchableOpacity>
+            </View>
+          )}
 
           {/* 병합 소스 1: 내 기기에서 외부 PDF 파일 업로드하여 합치기 */}
           <TouchableOpacity
@@ -1715,10 +2518,14 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
 
                     <TouchableOpacity
                       style={styles.mergeExecBtn}
-                      onPress={() => onMergePages(extracted, n, mergePosition)}
+                      onPress={() => dispatchMergeOrCreateNew(extracted, n)}
                     >
                       <Combine size={14} color="#FFFFFF" />
-                      <Text style={styles.mergeExecBtnText}>전체 병합 ({extracted.length}장)</Text>
+                      <Text style={styles.mergeExecBtnText}>
+                        {mergeOutputMode === 'new_pdf'
+                          ? `새 PDF로 결합 (${extracted.length}장)`
+                          : `전체 병합 (${extracted.length}장)`}
+                      </Text>
                     </TouchableOpacity>
                   </View>
 
@@ -1737,12 +2544,14 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                           onPress={() => {
                             const sorted = [...selectedPagesForNote].sort((a, b) => a - b);
                             const chosen = sorted.map((num) => extracted[num - 1]).filter(Boolean);
-                            onMergePages(chosen, n, mergePosition, undefined, sorted);
+                            dispatchMergeOrCreateNew(chosen, n, sorted);
                           }}
                         >
                           <Plus size={14} color="#FFFFFF" />
                           <Text style={styles.mergeExecBtnText}>
-                            선택한 {selectedPagesForNote.length}장만 현재 PDF에 넣기
+                            {mergeOutputMode === 'new_pdf'
+                              ? `선택 ${selectedPagesForNote.length}장 → 새 PDF 생성`
+                              : `선택한 ${selectedPagesForNote.length}장만 현재 PDF에 넣기`}
                           </Text>
                         </TouchableOpacity>
                       </View>
@@ -1791,7 +2600,8 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
             })}
           </View>
         </View>
-      )}
+        );
+      })()}
 
       {/* 3. PDF 분할 및 추출 (Split / Extract PDF) 모드 */}
       {mode === 'split' && (
@@ -1867,33 +2677,76 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
               {(() => {
                 const size = Math.max(1, Math.min(pdfPages.length, splitChunkSize));
                 const chunkCount = Math.ceil(pdfPages.length / size);
+                const cleanBase =
+                  splitBatchBaseTitle.trim().replace(/\.pdf$/i, '') ||
+                  title.replace(/\.pdf$/i, '') ||
+                  '분할문서';
                 const ranges = Array.from({ length: chunkCount }).map((_, i) => {
                   const s = i * size + 1;
                   const e = Math.min(pdfPages.length, (i + 1) * size);
-                  return s === e ? `P.${s}` : `P.${s}~${e}`;
+                  const rangeLabel = s === e ? `P.${s}` : `P.${s}~${e}`;
+                  const defaultName = `${cleanBase}_${s === e ? `p${s}` : `p${s}-${e}`}.pdf`;
+                  const customName = (splitChunkTitleOverrides[i] ?? defaultName).trim() || defaultName;
+                  return { idx: i, rangeLabel, defaultName, customName, pageCount: e - s + 1 };
                 });
+                const resolvedChunkTitles = ranges.map((r) =>
+                  r.customName.toLowerCase().endsWith('.pdf') ? r.customName : `${r.customName}.pdf`
+                );
                 return (
                   <>
-                    <Text style={styles.splitPreviewText}>
-                      총 {pdfPages.length}페이지 → <Text style={{ fontWeight: '900' }}>{chunkCount}개</Text>의 PDF 문서로 분할됩니다:
-                    </Text>
-                    <View style={styles.splitQuickRow}>
-                      {ranges.slice(0, 24).map((r, i) => (
-                        <View key={r} style={styles.splitRangePill}>
-                          <Text style={styles.splitRangePillText}>
-                            #{i + 1} {r}
-                          </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <Text style={styles.splitPreviewText}>
+                        <Text style={{ fontWeight: '900', color: '#991B1B' }}>
+                          {chunkCount}개 생성 · 각 최대 {size}쪽
+                        </Text>{' '}
+                        (총 {pdfPages.length}쪽 기준):
+                      </Text>
+                      <TextInput
+                        style={[styles.titleInput, { minWidth: 160, paddingVertical: 5 }]}
+                        value={splitBatchBaseTitle}
+                        onChangeText={setSplitBatchBaseTitle}
+                        placeholder="공통 파일명 접두어"
+                        placeholderTextColor="#94A3B8"
+                        accessibilityLabel="일괄 분할 기본 파일명"
+                      />
+                    </View>
+                    <View style={{ gap: 6 }}>
+                      {ranges.slice(0, 12).map((r) => (
+                        <View
+                          key={r.idx}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <View style={styles.splitRangePill}>
+                            <Text style={styles.splitRangePillText}>
+                              #{r.idx + 1} {r.rangeLabel} ({r.pageCount}쪽)
+                            </Text>
+                          </View>
+                          <TextInput
+                            style={[styles.titleInput, { flex: 1, minWidth: 180, paddingVertical: 4, fontSize: 12 }]}
+                            value={splitChunkTitleOverrides[r.idx] ?? r.defaultName}
+                            onChangeText={(txt) =>
+                              setSplitChunkTitleOverrides((prev) => ({ ...prev, [r.idx]: txt }))
+                            }
+                            placeholder={r.defaultName}
+                            placeholderTextColor="#94A3B8"
+                            accessibilityLabel={`분할 파일 ${r.idx + 1} 이름`}
+                          />
                         </View>
                       ))}
-                      {ranges.length > 24 && (
-                        <Text style={styles.splitPreviewText}>... 외 {ranges.length - 24}개</Text>
+                      {ranges.length > 12 && (
+                        <Text style={styles.splitPreviewText}>... 외 {ranges.length - 12}개 파일</Text>
                       )}
                     </View>
                     <TouchableOpacity
                       style={[styles.splitExtractBtn, chunkCount < 2 && { opacity: 0.4 }]}
                       disabled={chunkCount < 2 || !onSplitEveryNPages}
                       onPress={() =>
-                        onSplitEveryNPages?.(size, title.replace(/\.pdf$/i, '') || '분할문서')
+                        onSplitEveryNPages?.(size, cleanBase, resolvedChunkTitles)
                       }
                     >
                       <Scissors size={15} color="#FFFFFF" />
@@ -1979,14 +2832,26 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
 
             <View style={styles.splitInputsRow}>
               <View style={{ flex: 1 }}>
-                <Text style={styles.inputLabel}>페이지 범위 직접 입력 (예: 1-2, 4)</Text>
+                <Text style={styles.inputLabel}>페이지 범위 직접 입력 (예: 1-2, 4 · 전체 {pdfPages.length}쪽)</Text>
                 <TextInput
-                  style={styles.titleInput}
+                  style={[
+                    styles.titleInput,
+                    splitRangeError ? { borderColor: '#DC2626', backgroundColor: '#FEF2F2' } : null,
+                  ]}
                   value={splitRangeInput}
                   onChangeText={applyRangeString}
-                  placeholder="예: 1-2, 3"
+                  placeholder={`예: 1-${Math.min(3, Math.max(1, pdfPages.length))}`}
                   placeholderTextColor="#94A3B8"
                 />
+                {splitRangeError ? (
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626', marginTop: 4 }}>
+                    ⚠ {splitRangeError}
+                  </Text>
+                ) : (
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#047857', marginTop: 4 }}>
+                    ✓ 실시간 검증: 1개 파일 생성 · {selectedSplitPages.length}쪽 선택됨
+                  </Text>
+                )}
               </View>
               <View style={{ flex: 1.5 }}>
                 <Text style={styles.inputLabel}>생성될 분할 PDF 문서 제목</Text>
@@ -2020,6 +2885,27 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                   선택 페이지({selectedSplitPages.length}장)를 새 PDF 메모로 추출 저장 (원본 유지)
                 </Text>
               </TouchableOpacity>
+
+              {onDownloadSplitPdf && (
+                <TouchableOpacity
+                  style={[
+                    styles.splitDownloadBtn,
+                    selectedSplitPages.length === 0 && { opacity: 0.4 },
+                  ]}
+                  disabled={selectedSplitPages.length === 0}
+                  onPress={() =>
+                    onDownloadSplitPdf(
+                      selectedSplitPages,
+                      splitNewTitle.trim() || `${title.replace(/\.pdf$/i, '')}_추출.pdf`
+                    )
+                  }
+                >
+                  <FileDown size={15} color="#FFFFFF" />
+                  <Text style={styles.splitExtractBtnText}>
+                    선택 페이지({selectedSplitPages.length}장) .pdf 파일 다운로드
+                  </Text>
+                </TouchableOpacity>
+              )}
 
               {pdfPages.length > 1 &&
                 selectedSplitPages.length > 0 &&
@@ -2102,6 +2988,37 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
         </View>
       )}
     </ScrollView>
+    <PdfPasswordModal
+      visible={Boolean(studioPwdPrompt)}
+      fileName={studioPwdPrompt?.files[studioPwdPrompt.index]?.name || ''}
+      isIncorrectPassword={Boolean(studioPwdPrompt?.incorrect)}
+      isLoading={isMergeLoading}
+      errorMessage={studioPwdPrompt?.errorMessage}
+      onSubmit={(pwd) => {
+        if (!studioPwdPrompt) return;
+        if (studioPwdPrompt.kind === 'external_tray') {
+          void loadExternalSourceIntoTrayFile(studioPwdPrompt.files[0], pwd);
+        } else {
+          void processStudioMergeQueue(
+            studioPwdPrompt.files,
+            studioPwdPrompt.index,
+            studioPwdPrompt.parsedPrefix,
+            pwd
+          );
+        }
+      }}
+      onCancel={() => setStudioPwdPrompt(null)}
+      onPickAnotherFile={() => {
+        const kind = studioPwdPrompt?.kind;
+        setStudioPwdPrompt(null);
+        if (kind === 'external_tray') {
+          void handleLoadExternalPdfIntoTray();
+        } else {
+          void handleUploadPdfToMerge();
+        }
+      }}
+    />
+    </View>
   );
 };
 
@@ -2740,6 +3657,18 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     backgroundColor: '#DC2626',
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+  },
+  splitDownloadBtn: {
+    flex: 1,
+    minWidth: 240,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#059669',
     paddingVertical: 11,
     paddingHorizontal: 14,
     borderRadius: 10,

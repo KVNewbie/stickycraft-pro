@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { PlannerSticker } from '../types/note';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface PlannerStickerModalProps {
   visible: boolean;
@@ -101,6 +102,10 @@ export const PlannerStickerModal: React.FC<PlannerStickerModalProps> = ({
 }) => {
   const [activeCategory, setActiveCategory] = useState(0);
 
+  useWebEscapeKey(visible, onClose);
+
+  if (!visible) return null;
+
   const handleStickerClick = (sticker: { id: string; emoji: string; label: string; color: string }) => {
     onSelectSticker({
       id: sticker.id + '_' + Date.now(),
@@ -119,7 +124,7 @@ export const PlannerStickerModal: React.FC<PlannerStickerModalProps> = ({
       onRequestClose={onClose}
     >
       <View style={styles.overlay}>
-        <View style={styles.container}>
+        <View style={styles.container} accessibilityViewIsModal role="dialog" aria-modal={true}>
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.headerTitleRow}>
@@ -127,13 +132,18 @@ export const PlannerStickerModal: React.FC<PlannerStickerModalProps> = ({
                 <Ionicons name="sparkles" size={18} color="#8B5CF6" />
               </View>
               <View>
-                <Text style={styles.title}>Jnotes 디지털 플래너 스티커 팩</Text>
+                <Text style={styles.title}>디지털 플래너 스티커 팩</Text>
                 <Text style={styles.subtitle}>
-                  포스트잇에 감성 스티커 스탬프를 콕콕 붙여보세요!
+                  메모에 붙이는 장식 스탬프입니다 (일정·리마인더 날짜와는 별개).
                 </Text>
               </View>
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="스티커 팩 닫기"
+            >
               <Ionicons name="close" size={22} color="#64748B" />
             </TouchableOpacity>
           </View>
@@ -169,30 +179,37 @@ export const PlannerStickerModal: React.FC<PlannerStickerModalProps> = ({
           {/* Stickers Grid */}
           <ScrollView style={styles.stickersScroll} contentContainerStyle={styles.stickersGrid}>
             {STICKER_CATEGORIES[activeCategory].stickers.map((item) => (
-              <TouchableOpacity
+              <View
                 key={item.id}
                 style={[styles.stickerCard, { borderColor: item.color + '33' }]}
-                activeOpacity={0.7}
-                onPress={() => handleStickerClick(item)}
               >
-                <View style={[styles.emojiWrap, { backgroundColor: item.color + '15' }]}>
-                  <Text style={styles.emojiText}>{item.emoji}</Text>
-                </View>
-                <Text style={styles.stickerLabel} numberOfLines={1}>
-                  {item.label}
-                </Text>
+                <TouchableOpacity
+                  style={{ alignItems: 'center', width: '100%' }}
+                  activeOpacity={0.7}
+                  onPress={() => handleStickerClick(item)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${item.label} 장식 스티커 붙이기`}
+                >
+                  <View style={[styles.emojiWrap, { backgroundColor: item.color + '15' }]}>
+                    <Text style={styles.emojiText}>{item.emoji}</Text>
+                  </View>
+                  <Text style={styles.stickerLabel} numberOfLines={1}>
+                    {item.label}
+                  </Text>
+                </TouchableOpacity>
                 <TouchableOpacity
                   style={styles.insertTextBtn}
                   hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
-                  onPress={(e) => {
-                    e.stopPropagation();
+                  accessibilityRole="button"
+                  accessibilityLabel={`${item.label} 본문에 텍스트로 삽입`}
+                  onPress={() => {
                     onInsertStickerText(`${item.emoji} [${item.label}] `);
                     onClose();
                   }}
                 >
                   <Text style={styles.insertTextBtnLabel}>+본문 삽입</Text>
                 </TouchableOpacity>
-              </TouchableOpacity>
+              </View>
             ))}
           </ScrollView>
 

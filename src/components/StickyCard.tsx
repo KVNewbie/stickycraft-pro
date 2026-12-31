@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import { NoteManagementActions } from './NoteManagementActions';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -28,6 +29,19 @@ import { ShareCardModal } from './ShareCardModal';
 import { PaperTemplatePattern } from './PaperTemplatePattern';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { getSampleDocumentForNote } from '../constants/sampleDocuments';
+import {
+  getPrimaryPdfSourceLink,
+  parseCardLockAndSourceSnapshot,
+  serializeCardLockAndSource,
+} from '../utils/pdfSourceLink';
+import { getUnredactedNotePdfPages } from '../utils/pdfRedaction';
+import { getNoteDisplayTitle } from '../utils/unifiedSearch';
+import {
+  computeCropViewportTransform,
+  mapOriginalPinToViewport,
+  NormalizedCropRect,
+  renderCroppedImageWithStatus,
+} from '../utils/imageClipboard';
 
 interface StickyCardProps {
   note: Note;
@@ -180,15 +194,38 @@ const renderStrokeItem = (stroke: any) => {
   );
 };
 
-// SVG 벡터 데이터 및 일반 래스터 이미지 통합 렌더러
+// SVG 벡터 데이터 및 일반 래스터 이미지(비파괴 크롭 + 채우기 모드 + 마커 일관 렌더링) 통합 렌더러
 const RenderCardImage: React.FC<{
   uri: string;
+  cropRect?: NormalizedCropRect;
+  frameFillMode?: 'contain' | 'cover';
+  pins?: Note['images'][number]['pins'];
   style: any;
   resizeMode?: any;
-}> = ({ uri, style, resizeMode = 'cover' }) => {
-  if (uri && uri.startsWith('data:image/svg+xml;utf8,')) {
+}> = ({ uri, cropRect, frameFillMode, pins, style, resizeMode }) => {
+  const effectiveMode = frameFillMode || resizeMode || 'contain';
+  const [resolvedUri, setResolvedUri] = useState(uri);
+  const [cropApplied, setCropApplied] = useState(!cropRect);
+
+  useEffect(() => {
+    setResolvedUri(uri);
+    setCropApplied(!cropRect);
+    if (cropRect) {
+      let alive = true;
+      void renderCroppedImageWithStatus(uri, cropRect).then((res) => {
+        if (!alive) return;
+        setResolvedUri(res.uri);
+        setCropApplied(res.croppedApplied);
+      });
+      return () => {
+        alive = false;
+      };
+    }
+  }, [uri, cropRect]);
+
+  if (resolvedUri && resolvedUri.startsWith('data:image/svg+xml;utf8,')) {
     try {
-      const xml = decodeURIComponent(uri.replace('data:image/svg+xml;utf8,', ''));
+      const xml = decodeURIComponent(resolvedUri.replace('data:image/svg+xml;utf8,', ''));
       return (
         <View style={[{ overflow: 'hidden' }, style]}>
           <SvgXml xml={xml} width="100%" height="100%" />
@@ -198,7 +235,68 @@ const RenderCardImage: React.FC<{
       // ignore
     }
   }
-  return <Image source={{ uri }} style={style} resizeMode={resizeMode} />;
+
+  const visualTransform =
+    cropRect && !cropApplied ? computeCropViewportTransform(cropRect) : null;
+  const hasPins = Array.isArray(pins) && pins.length > 0;
+
+  if (visualTransform || hasPins) {
+    return (
+      <View style={[{ overflow: 'hidden', position: 'relative' }, style]}>
+        {visualTransform ? (
+          <Image
+            source={{ uri }}
+            style={{
+              position: 'absolute',
+              width: visualTransform.widthPct as any,
+              height: visualTransform.heightPct as any,
+              left: visualTransform.leftPct as any,
+              top: visualTransform.topPct as any,
+            }}
+            resizeMode="stretch"
+          />
+        ) : (
+          <Image
+            source={{ uri: resolvedUri }}
+            style={{ width: '100%', height: '100%' }}
+            resizeMode={effectiveMode}
+          />
+        )}
+        {hasPins &&
+          pins!.map((pin) => {
+            const mapped = mapOriginalPinToViewport(pin, cropRect);
+            if (!mapped.visible) return null;
+            return (
+              <View
+                key={pin.id}
+                pointerEvents="none"
+                style={{
+                  position: 'absolute',
+                  left: `${(mapped.vx * 100).toFixed(1)}%` as any,
+                  top: `${(mapped.vy * 100).toFixed(1)}%` as any,
+                  width: 16,
+                  height: 16,
+                  borderRadius: 8,
+                  marginLeft: -8,
+                  marginTop: -8,
+                  backgroundColor: pin.color || '#EF4444',
+                  borderWidth: 1.5,
+                  borderColor: '#FFFFFF',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ fontSize: 8.5, fontWeight: '900', color: '#FFFFFF' }}>
+                  {pin.label}
+                </Text>
+              </View>
+            );
+          })}
+      </View>
+    );
+  }
+
+  return <Image source={{ uri: resolvedUri }} style={style} resizeMode={effectiveMode} />;
 };
 
 export const StickyCard: React.FC<StickyCardProps> = React.memo(({
@@ -219,53 +317,53 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
     openWidgetModal,
     openLockModal,
     toggleNoteLock,
-    toggleArchiveNote,
     openReminderModal,
-    deleteNote,
     openPdfSourceLink,
   } = useNoteStore.getState();
 
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false);
-  const allNotes = useNoteStore((s) => s.notes);
+  const isRecentlyMoved = useNoteStore((s) => s.recentlyMovedNoteId === note.id);
+  const cardLockAndSourceRaw = useNoteStore((s) =>
+    serializeCardLockAndSource(s.notes, note)
+  );
 
-  const primarySourceLink =
-    note.pdfSourceLink ||
-    (note.pdfSourceLinks && note.pdfSourceLinks.length > 0
-      ? note.pdfSourceLinks[note.pdfSourceLinks.length - 1]
-      : undefined);
+  const primarySourceLink = getPrimaryPdfSourceLink(note);
 
-  // 발췌 스티커의 원문 문서명과 현재 쪽수를 고유 ID 기준으로 실시간 조회 (문서 이름 변경·페이지 이동 즉시 반영)
-  const resolvedSourceInfo = React.useMemo(() => {
-    if (!primarySourceLink) return null;
-    const targetDoc =
-      allNotes.find((n) => !n.isDeleted && n.id === primarySourceLink.sourceNoteId) ||
-      (primarySourceLink.sourceDocUid
-        ? allNotes.find((n) => !n.isDeleted && n.pdfDocUid === primarySourceLink.sourceDocUid)
-        : undefined) ||
-      allNotes.find(
-        (n) =>
-          !n.isDeleted &&
-          (n.title === primarySourceLink.sourceDocName ||
-            n.pdfName === primarySourceLink.sourceDocName)
-      );
-    let pageNum = primarySourceLink.fallbackPageNumber || 1;
-    if (targetDoc?.pdfPages && primarySourceLink.sourcePageId) {
-      const idx = targetDoc.pdfPages.findIndex((p) => p.id === primarySourceLink.sourcePageId);
-      if (idx >= 0) pageNum = idx + 1;
-    }
-    const rawDocName =
-      targetDoc?.title || targetDoc?.pdfName || primarySourceLink.sourceDocName || 'PDF 원문';
-    const docTitle = rawDocName.replace(/\.pdf$/i, '');
-    return { docTitle, pageNum };
-  }, [allNotes, primarySourceLink]);
+  const cardSnapshot = React.useMemo(
+    () => parseCardLockAndSourceSnapshot(cardLockAndSourceRaw, note.id),
+    [cardLockAndSourceRaw, note.id]
+  );
 
-  // 원문 보기 배지가 있을 때는 본문 하단의 정적 [출처: ... · P.N] 중복 줄을 제거하여 최신 쪽수와 충돌하지 않게 표시
+  // 발췌 스티커의 원문 문서명·현재 쪽수·연결 상태 및 잠금 상태를 경량 스냅샷으로 조회 (O(N²) 재렌더 방지)
+  const resolvedSourceInfo = cardSnapshot.source;
+  const lockState = cardSnapshot;
+  const isContentProtected = lockState.isProtected;
+
+  const resolveLockTargetNote = (): Note | null => {
+    if (!lockState.lockTargetId) return null;
+    if (lockState.lockTargetId === note.id) return note;
+    return (
+      useNoteStore.getState().notes.find((n) => n.id === lockState.lockTargetId) || null
+    );
+  };
+
+  // 체크리스트 메모의 중복 [x]/[ ] 원문 미러 및 발췌 스티커의 정적 [출처: ...] 중복 줄 제거
   const displayContent = React.useMemo(() => {
     if (!note.content) return '';
+    if (note.checklist && note.checklist.length > 0) {
+      const cleanedLines = note.content
+        .split('\n')
+        .filter((line) => !/^\s*\[[xX\s]\]\s*/.test(line))
+        .join('\n')
+        .trim();
+      if (!cleanedLines) return '';
+      if (!primarySourceLink) return cleanedLines;
+      return cleanedLines.replace(/\n*\s*\[출처:[^\]]+\]\s*$/g, '').trim();
+    }
     if (!primarySourceLink) return note.content;
     return note.content.replace(/\n*\s*\[출처:[^\]]+\]\s*$/g, '').trim();
-  }, [note.content, primarySourceLink]);
+  }, [note.content, note.checklist, primarySourceLink]);
 
   // 실제 오디오 스트림(data:audio, blob:, file:, http)이 존재하는 음성 메모만 표시 (가짜 시뮬레이션 항목 제외)
   const validAudioNotes = React.useMemo(
@@ -286,17 +384,24 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
   const rotationDeg = isCanvasItem ? `${note.rotation || 0}deg` : '0deg';
 
   const handleCardPress = () => {
-    if (note.isLocked) {
-      openLockModal(note, () => {
-        if (onPress) onPress();
-        else openEditNoteEditor(note);
-      });
+    if (onPress) {
+      const target = isContentProtected ? resolveLockTargetNote() : null;
+      if (isContentProtected && target) {
+        openLockModal(target, () => onPress());
+        return;
+      }
+      onPress();
       return;
     }
-    if (onPress) {
-      onPress();
+    openEditNoteEditor(note);
+  };
+
+  const runProtectedAction = (action: () => void) => {
+    const target = isContentProtected ? resolveLockTargetNote() : null;
+    if (isContentProtected && target) {
+      openLockModal(target, action);
     } else {
-      openEditNoteEditor(note);
+      action();
     }
   };
 
@@ -335,14 +440,25 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
       ? {
           id: note.id,
           name: note.pdfName || note.title,
-          pages: note.pdfPages.map((p, idx) => ({
+          pages: getUnredactedNotePdfPages(note).map((p, idx) => ({
             pageNumber: p.pageNumber || idx + 1,
             title: p.title,
-            subtitle: p.subtitle || (p.sourcePdfName ? `원본: ${p.sourcePdfName}` : ''),
+            subtitle:
+              p.subtitle ||
+              (note.pdfPages?.[idx]?.sourcePdfName
+                ? `원본: ${note.pdfPages[idx].sourcePdfName}`
+                : ''),
             content: p.content,
           })),
         }
-      : getSampleDocumentForNote(note.title, note.pdfName)
+      : (() => {
+          const sample = getSampleDocumentForNote(note.title, note.pdfName);
+          if (!sample) return null;
+          return {
+            ...sample,
+            pages: getUnredactedNotePdfPages(note, sample.pages),
+          };
+        })()
     : null;
 
   return (
@@ -377,31 +493,98 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
           styles.card,
           {
             backgroundColor: colorConfig.bg,
-            borderColor: colorConfig.cardBorder,
-            shadowColor: colorConfig.shadow,
+            borderColor: isRecentlyMoved ? '#2563EB' : colorConfig.cardBorder,
+            shadowColor: isRecentlyMoved ? '#2563EB' : colorConfig.shadow,
+          },
+          isRecentlyMoved && {
+            borderWidth: 2.5,
           },
         ]}
       >
+        {isRecentlyMoved && (
+          <View
+            accessibilityRole="text"
+            style={{
+              alignSelf: 'flex-start',
+              backgroundColor: '#EFF6FF',
+              borderWidth: 1,
+              borderColor: '#93C5FD',
+              borderRadius: 6,
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              marginBottom: 4,
+            }}
+          >
+            <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#1D4ED8' }}>
+              ✨ 방금 이동됨
+            </Text>
+          </View>
+        )}
         {/* Noteshelf 페이퍼 속지 템플릿 패턴 (줄간격 동기화) */}
         <PaperTemplatePattern template={note.paperTemplate} lineSpacing={dynamicLineHeight} />
 
-        {/* Card Header (슬림 헤더: 좌측 핀·상태 아이콘 + 우측 날짜·더보기 메뉴로 모바일 날짜 잘림 완벽 방지) */}
+        {/* Card Header (색상뿐 아니라 아이콘+텍스트로 고정·잠금·PDF·체크리스트 상태를 명확 구분) */}
         <View style={styles.header}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4, flex: 1 }}>
             <TouchableOpacity
               style={styles.pinButton}
               onPress={(e) => {
                 e.stopPropagation();
                 togglePin(note.id);
               }}
+              accessibilityRole="button"
+              accessibilityLabel={note.isPinned ? '고정 해제' : '고정'}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
               <Pin
-                size={15}
+                size={14}
                 color={note.isPinned ? '#E11D48' : colorConfig.textMuted}
                 fill={note.isPinned ? '#E11D48' : 'none'}
               />
             </TouchableOpacity>
+
+            {note.isPinned && (
+              <View style={{ backgroundColor: 'rgba(225,29,72,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 5 }}>
+                <Text style={{ fontSize: 10, fontWeight: '800', color: '#BE123C' }}>고정</Text>
+              </View>
+            )}
+
+            {isContentProtected && (
+              <TouchableOpacity
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 2, backgroundColor: 'rgba(239,68,68,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 5 }}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  if (note.isLocked) {
+                    openLockModal(note, () => toggleNoteLock(note.id));
+                  } else {
+                    const target = resolveLockTargetNote();
+                    if (target) {
+                      openLockModal(target, () => openEditNoteEditor(note, true));
+                    }
+                  }
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="잠긴 메모 잠금 해제"
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+              >
+                <Ionicons name="lock-closed" size={11} color="#DC2626" />
+                <Text style={{ fontSize: 10, fontWeight: '800', color: '#DC2626' }}>잠금</Text>
+              </TouchableOpacity>
+            )}
+
+            {isPdfNote && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, backgroundColor: 'rgba(37,99,235,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 5 }}>
+                <FileText size={10} color="#1D4ED8" />
+                <Text style={{ fontSize: 10, fontWeight: '800', color: '#1D4ED8' }}>PDF</Text>
+              </View>
+            )}
+
+            {note.checklist && note.checklist.length > 0 && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, backgroundColor: 'rgba(5,150,105,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 5 }}>
+                <CheckSquare size={10} color="#047857" />
+                <Text style={{ fontSize: 10, fontWeight: '800', color: '#047857' }}>체크</Text>
+              </View>
+            )}
 
             {note.reminder && (
               <TouchableOpacity
@@ -409,23 +592,11 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                   e.stopPropagation();
                   openReminderModal(note);
                 }}
+                accessibilityRole="button"
+                accessibilityLabel="리마인더 설정 열기"
                 hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
               >
-                <Ionicons name="alarm" size={14} color="#DC2626" />
-              </TouchableOpacity>
-            )}
-
-            {note.isLocked && (
-              <TouchableOpacity
-                onPress={(e) => {
-                  e.stopPropagation();
-                  openLockModal(note, () => {
-                    toggleNoteLock(note.id);
-                  });
-                }}
-                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-              >
-                <Ionicons name="lock-closed" size={13} color="#EF4444" />
+                <Ionicons name="alarm" size={13} color="#DC2626" />
               </TouchableOpacity>
             )}
           </View>
@@ -438,6 +609,7 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
             <TouchableOpacity
               accessibilityRole="button"
               accessibilityLabel="메모 메뉴 더보기"
+              aria-expanded={isActionMenuOpen}
               onPress={(e) => {
                 e.stopPropagation();
                 setIsActionMenuOpen((prev) => !prev);
@@ -479,16 +651,19 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
               borderColor: 'rgba(15, 23, 42, 0.08)',
             }}
           >
+            <NoteManagementActions note={note} onDone={() => setIsActionMenuOpen(false)} />
             <TouchableOpacity
               onPress={(e) => {
                 e.stopPropagation();
                 setIsActionMenuOpen(false);
-                openWidgetModal(note);
+                runProtectedAction(() => openWidgetModal(note));
               }}
+              accessibilityRole="button"
+              accessibilityLabel="위젯 미리보기 열기"
               style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 6, paddingVertical: 3 }}
             >
               <Ionicons name="apps-outline" size={13} color="#334155" />
-              <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>위젯</Text>
+              <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>위젯 미리보기</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
@@ -537,7 +712,7 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
               onPress={(e) => {
                 e.stopPropagation();
                 setIsActionMenuOpen(false);
-                duplicateNote(note.id);
+                runProtectedAction(() => duplicateNote(note.id));
               }}
               style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 6, paddingVertical: 3 }}
             >
@@ -549,7 +724,7 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
               onPress={(e) => {
                 e.stopPropagation();
                 setIsActionMenuOpen(false);
-                setIsShareModalOpen(true);
+                runProtectedAction(() => setIsShareModalOpen(true));
               }}
               style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 6, paddingVertical: 3 }}
             >
@@ -557,66 +732,59 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
               <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>공유</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity
-              onPress={(e) => {
-                e.stopPropagation();
-                setIsActionMenuOpen(false);
-                toggleArchiveNote(note.id);
-              }}
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 6, paddingVertical: 3 }}
-            >
-              <Ionicons name="archive-outline" size={13} color="#334155" />
-              <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>보관</Text>
-            </TouchableOpacity>
 
-            <TouchableOpacity
-              onPress={(e) => {
-                e.stopPropagation();
-                setIsActionMenuOpen(false);
-                deleteNote(note.id);
-              }}
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 6, paddingVertical: 3 }}
-            >
-              <Ionicons name="trash-outline" size={13} color="#DC2626" />
-              <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>삭제</Text>
-            </TouchableOpacity>
           </View>
         )}
 
-        {/* Title */}
+        {/* Title (잠금 배지는 상단 헤더 1곳 + 본문 보호 실드로 통일하여 아이콘 3중 중복 제거) */}
         {note.isLocked ? (
-          <TouchableOpacity activeOpacity={0.8} onPress={handleCardPress} style={styles.lockedTitleRow}>
-            <Ionicons name="lock-closed" size={15} color="#EF4444" />
-            <Text style={[styles.title, { color: colorConfig.text, marginLeft: 6 }]}>
-              {note.title || '잠긴 메모'}
+          <TouchableOpacity activeOpacity={0.8} onPress={handleCardPress} accessibilityRole="button" accessibilityLabel="비밀번호로 보호된 메모 열기" style={styles.lockedTitleRow}>
+            <Text style={[styles.title, { color: colorConfig.text }]} numberOfLines={2}>
+              비밀번호로 보호된 메모
             </Text>
           </TouchableOpacity>
-        ) : note.title ? (
-          <TouchableOpacity
-            activeOpacity={0.8}
-            onPress={handleCardPress}
-            {...(Platform.OS === 'web' ? ({ onClick: handleCardPress } as any) : {})}
-          >
-            <Text
-              style={[styles.title, { color: colorConfig.text }]}
-              numberOfLines={2}
+        ) : (() => {
+          const derivedTitle = getNoteDisplayTitle(note, '');
+          if (!derivedTitle) return null;
+          return (
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={handleCardPress}
+              accessibilityRole="button"
+              accessibilityLabel={`${derivedTitle} 메모 열기`}
+              style={Platform.OS === 'web' ? ({ outlineStyle: 'none' } as any) : undefined}
             >
-              {note.title}
-            </Text>
-          </TouchableOpacity>
-        ) : null}
+              <Text
+                style={[styles.title, { color: colorConfig.text }]}
+                numberOfLines={2}
+              >
+                {derivedTitle}
+              </Text>
+            </TouchableOpacity>
+          );
+        })()}
 
-        {/* PDF 발췌 스티커: 실시간 원문 문서명 · 현재 쪽수가 반영되는 원문 보기 참조 링크 버튼 */}
-        {!note.isLocked && primarySourceLink && (
+        {/* PDF 발췌 스티커: 원문 보기 + 실시간 연결 상태(연결됨 / 잠긴 원문 / 동일 이름 / 휴지통 / 삭제됨) 함께 표시 */}
+        {!note.isLocked && primarySourceLink && resolvedSourceInfo && (
           <TouchableOpacity
             style={{
               flexDirection: 'row',
               alignItems: 'center',
               alignSelf: 'flex-start',
               gap: 5,
-              backgroundColor: '#EFF6FF',
+              backgroundColor:
+                resolvedSourceInfo.status === 'locked'
+                  ? '#FEF2F2'
+                  : resolvedSourceInfo.status === 'linked'
+                  ? '#EFF6FF'
+                  : '#FFFBEB',
               borderWidth: 1,
-              borderColor: '#93C5FD',
+              borderColor:
+                resolvedSourceInfo.status === 'locked'
+                  ? '#FECACA'
+                  : resolvedSourceInfo.status === 'linked'
+                  ? '#93C5FD'
+                  : '#FCD34D',
               paddingHorizontal: 9,
               paddingVertical: 4,
               borderRadius: 8,
@@ -627,20 +795,45 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
               e.stopPropagation();
               openPdfSourceLink(primarySourceLink);
             }}
-            {...(Platform.OS === 'web'
-              ? ({
-                  onClick: (e: any) => {
-                    e.stopPropagation();
-                    openPdfSourceLink(primarySourceLink);
-                  },
-                } as any)
-              : {})}
+            accessibilityRole="button"
+            accessibilityLabel={`원문 보기 ${resolvedSourceInfo.docTitle} ${resolvedSourceInfo.statusLabel}`}
           >
-            <Ionicons name="book-outline" size={12} color="#1D4ED8" />
-            <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8', flexShrink: 1 }} numberOfLines={1}>
-              {resolvedSourceInfo
-                ? `원문 보기 · ${resolvedSourceInfo.docTitle} (P.${resolvedSourceInfo.pageNum}쪽) →`
-                : '원문 보기 (발췌 위치 이동 →)'}
+            <Ionicons
+              name={
+                resolvedSourceInfo.status === 'locked'
+                  ? 'lock-closed'
+                  : resolvedSourceInfo.status === 'linked'
+                  ? 'book-outline'
+                  : 'warning-outline'
+              }
+              size={12}
+              color={
+                resolvedSourceInfo.status === 'locked'
+                  ? '#DC2626'
+                  : resolvedSourceInfo.status === 'linked'
+                  ? '#1D4ED8'
+                  : '#B45309'
+              }
+            />
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: '800',
+                color:
+                  resolvedSourceInfo.status === 'locked'
+                    ? '#DC2626'
+                    : resolvedSourceInfo.status === 'linked'
+                    ? '#1D4ED8'
+                    : '#B45309',
+                flexShrink: 1,
+              }}
+              numberOfLines={1}
+            >
+              {resolvedSourceInfo.status === 'linked'
+                ? `원문 보기 · ${resolvedSourceInfo.docTitle} (P.${resolvedSourceInfo.pageNumber}쪽) · 연결됨`
+                : resolvedSourceInfo.status === 'locked'
+                ? `원문 보기 · ${resolvedSourceInfo.docTitle} (${resolvedSourceInfo.statusLabel})`
+                : `원문 연결 확인 · ${resolvedSourceInfo.docTitle} (${resolvedSourceInfo.statusLabel})`}
             </Text>
           </TouchableOpacity>
         )}
@@ -685,25 +878,31 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
           </View>
         )}
 
-        {/* In-Note Scrollable Content Area or Locked Shield */}
+        {/* In-Note Scrollable Content Area or Locked Shield (잠긴 메모 및 잠긴 PDF 발췌문 동일 보호) */}
         <View style={[styles.contentContainer, (isPdfNote || (note.audioNotes && note.audioNotes.length > 0)) && { maxHeight: 340 }]}>
-          {note.isLocked ? (
+          {isContentProtected ? (
             <TouchableOpacity
               style={styles.lockedContainer}
               onPress={handleCardPress}
+              accessibilityRole="button"
+              accessibilityLabel="잠긴 내용 PIN 입력 후 열기"
               activeOpacity={0.8}
             >
               <View style={styles.lockedIconWrap}>
                 <Ionicons name="lock-closed" size={24} color="#64748B" />
               </View>
-              <Text style={styles.lockedText}>비밀번호로 보호된 메모</Text>
+              <Text style={styles.lockedText}>
+                {lockState.reason === 'source_pdf'
+                  ? '잠긴 PDF에서 발췌된 메모'
+                  : '비밀번호로 보호된 메모'}
+              </Text>
               <Text style={styles.lockedSubText}>탭하여 PIN 입력 후 열기</Text>
             </TouchableOpacity>
           ) : (
             <ScrollView
               style={styles.innerScrollView}
               nestedScrollEnabled={true}
-              showsVerticalScrollIndicator={true}
+              showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.scrollContent}
             >
             {/* Top Images Horizontal Slider */}
@@ -719,12 +918,15 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                     activeOpacity={0.85}
                     onPress={(e) => {
                       e.stopPropagation();
-                      openImageViewer(img.uri);
+                      openImageViewer(img.uri, { cropRect: img.cropRect, pins: img.pins });
                     }}
                     style={styles.imageThumbWrapper}
                   >
                     <RenderCardImage
                       uri={img.uri}
+                      cropRect={img.cropRect}
+                      frameFillMode={img.frameFillMode}
+                      pins={img.pins}
                       style={[
                         styles.imageThumb,
                         img.size === 'small' && { width: 60, height: 60 },
@@ -744,7 +946,6 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
               <TouchableOpacity
                 activeOpacity={0.92}
                 onPress={handleCardPress}
-                {...(Platform.OS === 'web' ? ({ onClick: handleCardPress } as any) : {})}
                 style={styles.pdfMiniSheetWrapper}
               >
                 <View style={styles.pdfMiniSheet}>
@@ -881,12 +1082,18 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                           activeOpacity={0.85}
                           onPress={(e) => {
                             e.stopPropagation();
-                            openImageViewer(wrapImg.uri);
+                            openImageViewer(wrapImg.uri, {
+                              cropRect: wrapImg.cropRect,
+                              pins: wrapImg.pins,
+                            });
                           }}
                           style={styles.wrapImageThumb}
                         >
                           <RenderCardImage
                             uri={wrapImg.uri}
+                            cropRect={wrapImg.cropRect}
+                            frameFillMode={wrapImg.frameFillMode}
+                            pins={wrapImg.pins}
                             style={{
                               width: wrapImg.customWidth ? Math.min(130, wrapImg.customWidth) : 95,
                               height: wrapImg.customHeight ? Math.min(130, wrapImg.customHeight) : 85,
@@ -939,12 +1146,18 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                           activeOpacity={0.85}
                           onPress={(e) => {
                             e.stopPropagation();
-                            openImageViewer(wrapImg.uri);
+                            openImageViewer(wrapImg.uri, {
+                              cropRect: wrapImg.cropRect,
+                              pins: wrapImg.pins,
+                            });
                           }}
                           style={styles.wrapImageThumb}
                         >
                           <RenderCardImage
                             uri={wrapImg.uri}
+                            cropRect={wrapImg.cropRect}
+                            frameFillMode={wrapImg.frameFillMode}
+                            pins={wrapImg.pins}
                             style={{
                               width: wrapImg.customWidth ? Math.min(130, wrapImg.customWidth) : 95,
                               height: wrapImg.customHeight ? Math.min(130, wrapImg.customHeight) : 85,
@@ -967,6 +1180,8 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                       >
                         <RenderCardImage
                           uri={wrapImg.uri}
+                          cropRect={wrapImg.cropRect}
+                          frameFillMode={wrapImg.frameFillMode}
                           style={[
                             StyleSheet.absoluteFillObject,
                             { opacity: wrapImg.opacity ?? 0.45, borderRadius: 8 },
@@ -1020,18 +1235,24 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                               activeOpacity={0.85}
                               onPress={(e) => {
                                 e.stopPropagation();
-                                openImageViewer(middleImg.uri);
+                                openImageViewer(middleImg.uri, {
+                                  cropRect: middleImg.cropRect,
+                                  pins: middleImg.pins,
+                                });
                               }}
                               style={styles.inlineImageWrapper}
                             >
                             <RenderCardImage
                               uri={middleImg.uri}
+                              cropRect={middleImg.cropRect}
+                              frameFillMode={middleImg.frameFillMode}
+                              pins={middleImg.pins}
                               style={{
                                 width: '100%',
                                 height: middleImg.customHeight ? Math.min(180, middleImg.customHeight) : 130,
                                 borderRadius: 8,
                               }}
-                              resizeMode="cover"
+                              resizeMode={middleImg.frameFillMode || 'contain'}
                             />
                               <View style={styles.zoomBadge}>
                                 <ImageIcon size={10} color="#FFFFFF" />
@@ -1065,9 +1286,9 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                         <TouchableOpacity
                           activeOpacity={0.9}
                           onPress={handleCardPress}
-                          {...(Platform.OS === 'web' ? ({ onClick: handleCardPress } as any) : {})}
                         >
                           <Text
+                            numberOfLines={isCanvasItem ? undefined : 4}
                             style={[
                               styles.contentText,
                               {
@@ -1082,21 +1303,32 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                         </TouchableOpacity>
                       ) : null}
 
-                      {inlineImages.length > 0 && (
+                      {note.noteType !== 'canvas' && inlineImages.length > 0 && (
                         <View style={styles.inlineImagesContainer}>
                           {inlineImages.map((img, idx) => {
                             const hasCustom = img.customWidth || img.customHeight;
+                            const cardAlign =
+                              img.align === 'center'
+                                ? 'center'
+                                : img.align === 'right'
+                                ? 'flex-end'
+                                : 'flex-start';
                             return (
                               <TouchableOpacity
                                 key={img.id || idx.toString()}
                                 activeOpacity={0.85}
                                 onPress={(e) => {
                                   e.stopPropagation();
-                                  openImageViewer(img.uri);
+                                  openImageViewer(img.uri, {
+                                    cropRect: img.cropRect,
+                                    pins: img.pins,
+                                  });
                                 }}
                                 style={[
                                   styles.inlineImageWrapper,
                                   {
+                                    alignSelf: cardAlign,
+                                    maxWidth: '100%',
                                     transform: [
                                       { translateX: img.x || 0 },
                                       { translateY: img.y || 0 },
@@ -1114,10 +1346,18 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                                     <>
                                       <RenderCardImage
                                         uri={img.uri}
+                                        cropRect={img.cropRect}
+                                        frameFillMode={img.frameFillMode}
+                                        pins={img.pins}
                                         style={[
                                           styles.inlineImage,
                                           hasCustom
-                                            ? { width: img.customWidth || 180, height: img.customHeight || 140 }
+                                            ? {
+                                                width: Math.min(260, img.customWidth || 180),
+                                                maxWidth: '100%',
+                                                height: Math.min(180, img.customHeight || 130),
+                                                backgroundColor: '#FFFFFF',
+                                              }
                                             : isPdfExcerptImg
                                             ? {
                                                 height: 150,
@@ -1132,14 +1372,16 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                                             ? { height: 200, width: '100%' }
                                             : { height: 140, width: '100%' },
                                         ]}
-                                        resizeMode={isPdfExcerptImg ? 'contain' : 'cover'}
+                                        resizeMode={img.frameFillMode || (isPdfExcerptImg || hasCustom ? 'contain' : 'cover')}
                                       />
                                       {isPdfExcerptImg && img.caption ? (
                                         <View
                                           style={{
                                             position: 'absolute',
                                             left: 6,
+                                            right: 28,
                                             bottom: 6,
+                                            alignSelf: 'flex-start',
                                             backgroundColor: 'rgba(15, 23, 42, 0.78)',
                                             paddingHorizontal: 6,
                                             paddingVertical: 2,
@@ -1166,12 +1408,15 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                   );
                 })()}
 
-                {/* Free Drawing / Handwriting Strokes Layer (DrawNote & Notewise) */}
-                {(note.freeDrawingData || (note.strokes && note.strokes.length > 0)) && (
+                {/* Free Drawing / Handwriting Strokes + TextBox Layer (DrawNote & Notewise) */}
+                {(note.freeDrawingData ||
+                  (note.strokes && note.strokes.length > 0) ||
+                  (note.noteType === 'canvas' &&
+                    ((note.textBoxes && note.textBoxes.length > 0) ||
+                      (note.images && note.images.length > 0)))) && (
                   <TouchableOpacity
                     activeOpacity={0.9}
                     onPress={handleCardPress}
-                    {...(Platform.OS === 'web' ? ({ onClick: handleCardPress } as any) : {})}
                     style={styles.drawingCardContainer}
                   >
                     {note.freeDrawingData ? (
@@ -1187,9 +1432,78 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                             <PaperTemplatePattern template={note.paperTemplate} />
                           </View>
                         )}
+                        {/* 1페이지 첨부 이미지 썸네일 오버레이 */}
+                        {note.noteType === 'canvas' &&
+                          note.images
+                            ?.filter((img) => (img.pageIndex || 1) === 1)
+                            .map((img) => {
+                              const leftPct = Math.min(68, Math.max(3, ((img.x || 72) / 720) * 100));
+                              const topPct = Math.min(62, Math.max(4, ((img.y || 120) / 1018) * 100));
+                              const widthPct = Math.min(65, Math.max(20, ((img.customWidth || 260) / 720) * 100));
+                              return (
+                                <View
+                                  key={img.id}
+                                  pointerEvents="none"
+                                  style={{
+                                    position: 'absolute',
+                                    left: `${leftPct}%`,
+                                    top: `${topPct}%`,
+                                    width: `${widthPct}%`,
+                                    height: 54,
+                                    borderRadius: 4,
+                                    overflow: 'hidden',
+                                    borderWidth: 1,
+                                    borderColor: 'rgba(15,23,42,0.12)',
+                                    backgroundColor: '#FFFFFF',
+                                  }}
+                                >
+                                  <RenderCardImage
+                                    uri={img.uri}
+                                    cropRect={img.cropRect}
+                                    frameFillMode={img.frameFillMode}
+                                    style={{ width: '100%', height: '100%' }}
+                                    resizeMode={img.frameFillMode || 'contain'}
+                                  />
+                                </View>
+                              );
+                            })}
                         <Svg width="100%" height={140} viewBox="0 0 720 1018" preserveAspectRatio="xMidYMid meet">
-                          {note.strokes?.map(renderStrokeItem)}
+                          {note.strokes
+                            ?.filter((s) => (s.pageIndex || 1) === 1)
+                            .map(renderStrokeItem)}
                         </Svg>
+                        {/* 1페이지 텍스트 상자 미리보기 */}
+                        {note.textBoxes &&
+                          note.textBoxes
+                            .filter((t) => (t.pageIndex || 1) === 1 && t.text?.trim())
+                            .map((t) => {
+                              const leftPct = Math.min(64, Math.max(4, (t.x / 720) * 100));
+                              const topPct = Math.min(72, Math.max(6, (t.y / 1018) * 100));
+                              return (
+                                <View
+                                  key={t.id}
+                                  pointerEvents="none"
+                                  style={[
+                                    styles.pdfMiniStickyNote,
+                                    {
+                                      left: `${leftPct}%`,
+                                      top: `${topPct}%`,
+                                      backgroundColor: t.backgroundColor || 'rgba(255,255,255,0.92)',
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.pdfMiniStickyText,
+                                      { color: t.color || '#1E293B' },
+                                    ]}
+                                    numberOfLines={2}
+                                  >
+                                    {t.text}
+                                  </Text>
+                                </View>
+                              );
+                            })}
                       </View>
                     )}
                   </TouchableOpacity>
@@ -1279,6 +1593,15 @@ export const StickyCard: React.FC<StickyCardProps> = React.memo(({
                         updateNote(note.id, {
                           audioNotes: note.audioNotes.map((a) =>
                             a.id === audio.id ? { ...a, title: newTitle } : a
+                          ),
+                        });
+                      }
+                    }}
+                    onUpdateAudio={(partial) => {
+                      if (note.audioNotes) {
+                        updateNote(note.id, {
+                          audioNotes: note.audioNotes.map((a) =>
+                            a.id === audio.id ? { ...a, ...partial } : a
                           ),
                         });
                       }

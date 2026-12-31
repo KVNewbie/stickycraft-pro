@@ -33,11 +33,6 @@
    - 핀 고정(Pin to top), 실시간 통합 검색, 색상별/사진별 필터링
    - 데이터 오프라인 로컬 저장 (AsyncStorage) 및 JSON 백업/복원
 
-6. **배너 광고 (Google AdMob) 통합 슬롯**
-   - UX를 해치지 않도록 하단 Safe Area에 최적화된 고정형 배너
-   - Google 공식 AdMob 테스트 광고 단위 탑재
-   - 실제 배포 시 상용 Ad Unit ID 교체만으로 즉시 광고 수익화 가능
-
 ---
 
 ## 🚀 빠른 시작 및 테스트 방법
@@ -87,19 +82,6 @@ eas build --platform ios
 
 ---
 
-## 💰 Google AdMob 실제 광고 단위 연동 방법
-
-`src/components/AdBannerSlot.tsx` 파일에서 발급받으신 AdMob 배너 광고 단위 ID를 입력하시면 즉시 실제 상용 광고가 송출됩니다:
-
-```typescript
-export const ADMOB_PROD_UNIT_IDS = {
-  android: 'ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY', // 발급받은 안드로이드 배너 ID
-  ios: 'ca-app-pub-XXXXXXXXXXXXXXXX/ZZZZZZZZZZ',     // 발급받은 iOS 배너 ID
-};
-```
-
----
-
 ## 📁 프로젝트 구조
 
 ```
@@ -124,6 +106,5 @@ Note app/
         ├── CanvasView.tsx      # 2D 자유 드래그 캔버스 보드 뷰 (PanResponder 제스처)
         ├── NoteEditorModal.tsx # 고도화된 작성/수정 모달 (사진 첨부, 체크리스트, 팔레트)
         ├── ImageViewerModal.tsx# 고화질 사진 풀스크린 라이트박스 뷰어
-        ├── BackupSettingsModal.tsx # JSON 백업/복원 및 앱 설정 모달
-        └── AdBannerSlot.tsx    # Google AdMob 배너 광고 슬롯
+        └── BackupSettingsModal.tsx # JSON 백업/복원 및 앱 설정 모달
 ```

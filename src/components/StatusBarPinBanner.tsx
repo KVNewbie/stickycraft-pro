@@ -11,14 +11,17 @@ import { Pin, X, ChevronDown, ChevronUp, Bell, CheckSquare } from 'lucide-react-
 import { useNoteStore } from '../store/useNoteStore';
 import { NOTE_COLORS } from '../constants/colors';
 import { Note } from '../types/note';
+import { getEffectiveLockState } from '../utils/pdfSourceLink';
 
 export const StatusBarPinBanner: React.FC = () => {
-  const { notes, setNoteReminder, openEditNoteEditor, openLockModal } = useNoteStore();
+  const notes = useNoteStore((s) => s.notes);
+  const { setNoteReminder, openEditNoteEditor } = useNoteStore.getState();
   const [isExpanded, setIsExpanded] = useState(true);
 
   // Find all active notes with pinToStatusBar
-  const pinnedNotes = notes.filter(
-    (n) => !n.isDeleted && n.reminder && n.reminder.pinToStatusBar
+  const pinnedNotes = React.useMemo(
+    () => notes.filter((n) => !n.isDeleted && n.reminder && n.reminder.pinToStatusBar),
+    [notes]
   );
 
   if (pinnedNotes.length === 0) {
@@ -26,11 +29,7 @@ export const StatusBarPinBanner: React.FC = () => {
   }
 
   const handleOpenNote = (note: Note) => {
-    if (note.isLocked) {
-      openLockModal(note, () => openEditNoteEditor(note));
-    } else {
-      openEditNoteEditor(note);
-    }
+    openEditNoteEditor(note);
   };
 
   const handleUnpin = (note: Note) => {
@@ -59,6 +58,8 @@ export const StatusBarPinBanner: React.FC = () => {
         <TouchableOpacity
           style={styles.toggleCollapseBtn}
           onPress={() => setIsExpanded(!isExpanded)}
+          accessibilityRole="button"
+          accessibilityLabel={isExpanded ? '고정 알림 배너 접기' : '고정 알림 배너 펼치기'}
         >
           {isExpanded ? (
             <ChevronUp size={16} color="#64748B" />
@@ -77,6 +78,7 @@ export const StatusBarPinBanner: React.FC = () => {
         >
           {pinnedNotes.map((note) => {
             const colorCfg = NOTE_COLORS[note.color] || NOTE_COLORS.yellow;
+            const lockState = getEffectiveLockState(notes, note);
             const isChecklist = note.checklist && note.checklist.length > 0;
             const completedCount = isChecklist
               ? note.checklist!.filter((c) => c.completed).length
@@ -90,6 +92,14 @@ export const StatusBarPinBanner: React.FC = () => {
                   { backgroundColor: colorCfg.bg, borderColor: colorCfg.cardBorder },
                 ]}
                 onPress={() => handleOpenNote(note)}
+                accessibilityRole="button"
+                accessibilityLabel={`${
+                  lockState.isProtected
+                    ? lockState.reason === 'source_pdf'
+                      ? '잠긴 PDF 발췌 메모'
+                      : '비밀번호로 보호된 메모'
+                    : note.title || '제목 없음'
+                } 고정 알림 메모 열기`}
                 activeOpacity={0.8}
               >
                 {/* Left accent color strip */}
@@ -106,7 +116,11 @@ export const StatusBarPinBanner: React.FC = () => {
                       style={[styles.cardTitle, { color: colorCfg.text }]}
                       numberOfLines={1}
                     >
-                      {note.title || '제목 없음'}
+                      {lockState.isProtected
+                        ? lockState.reason === 'source_pdf'
+                          ? '🔒 잠긴 PDF에서 발췌된 메모'
+                          : '🔒 비밀번호로 보호된 메모'
+                        : note.title || '제목 없음'}
                     </Text>
                     {note.reminder?.time && (
                       <Text style={styles.timeBadge}>{note.reminder.time}</Text>
@@ -117,8 +131,10 @@ export const StatusBarPinBanner: React.FC = () => {
                     style={[styles.cardSnippet, { color: colorCfg.text }]}
                     numberOfLines={1}
                   >
-                    {note.isLocked
-                      ? '🔒 비밀번호로 보호된 메모'
+                    {lockState.isProtected
+                      ? lockState.reason === 'source_pdf'
+                        ? '🔒 잠긴 PDF에서 발췌된 메모'
+                        : '🔒 비밀번호로 보호된 메모'
                       : isChecklist
                       ? `[체크리스트 ${completedCount}/${note.checklist!.length}] ${note.checklist![0]?.text || ''}`
                       : note.content || '내용 없음'}
@@ -132,6 +148,14 @@ export const StatusBarPinBanner: React.FC = () => {
                     e.stopPropagation();
                     handleUnpin(note);
                   }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${
+                    lockState.isProtected
+                      ? lockState.reason === 'source_pdf'
+                        ? '잠긴 PDF 발췌 메모'
+                        : '비밀번호로 보호된 메모'
+                      : note.title || '제목 없음'
+                  } 상태표시줄 고정 해제`}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 >
                   <X size={14} color="#64748B" />

@@ -10,6 +10,7 @@ import {
 import { Check, X, Palette } from 'lucide-react-native';
 import { NoteColorId } from '../types/note';
 import { NOTE_COLORS, COLOR_KEYS } from '../constants/colors';
+import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface ColorNoteColorMapModalProps {
   visible: boolean;
@@ -24,6 +25,8 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
   onSelectColor,
   onClose,
 }) => {
+  useWebEscapeKey(visible, onClose);
+
   if (!visible) return null;
 
   return (
@@ -40,6 +43,9 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
       >
         <TouchableOpacity
           style={styles.dialogCard}
+          accessibilityViewIsModal
+          role="dialog"
+          aria-modal={true}
           activeOpacity={1}
           onPress={(e) => e.stopPropagation()}
         >
@@ -57,6 +63,8 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
             <TouchableOpacity
               onPress={onClose}
               style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="컬러 맵 닫기"
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             >
               <X size={18} color="#64748B" />
