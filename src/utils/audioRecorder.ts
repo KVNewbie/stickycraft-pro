@@ -5,6 +5,7 @@ export interface RecordedAudioResult {
   uri: string;
   durationSec: number;
   mimeType: string;
+  isTemporaryPath?: boolean;
 }
 
 export interface ActiveRecordingSession {
@@ -464,6 +465,7 @@ export async function startNativeAudioRecording(
       }
 
       let finalUri = rawUri;
+      let isTemporaryPath = false;
       if (
         FileSystemMod?.documentDirectory &&
         typeof FileSystemMod.copyAsync === 'function' &&
@@ -483,6 +485,7 @@ export async function startNativeAudioRecording(
           }
         } catch {
           finalUri = rawUri;
+          isTemporaryPath = true;
         }
       }
 
@@ -494,6 +497,7 @@ export async function startNativeAudioRecording(
         uri: finalUri,
         durationSec,
         mimeType: 'audio/mp4',
+        ...(isTemporaryPath ? { isTemporaryPath: true } : {}),
       };
     })();
     return stopPromise;

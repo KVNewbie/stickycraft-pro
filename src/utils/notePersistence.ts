@@ -77,7 +77,7 @@ function serializeSameTabFallback<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function withCrossTabStorageLock<T>(fn: () => Promise<T>): Promise<T> {
+export async function withCrossTabStorageLock<T>(fn: () => Promise<T>): Promise<T> {
   if (Platform.OS !== 'web') {
     return fn();
   }

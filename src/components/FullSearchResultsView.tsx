@@ -947,7 +947,19 @@ export const FullSearchResultsView: React.FC = () => {
                       <X size={11} color="#047857" />
                     </TouchableOpacity>
                   )}
-                  {includeArchivedInSearch && (
+                  {activeSmartBoard?.query.includeArchived ? (
+                    <View
+                      style={[
+                        styles.scopePill,
+                        { backgroundColor: '#FEF3C7', borderColor: '#FCD34D' },
+                      ]}
+                      accessibilityLabel="저장된 검색 조건으로 보관함이 항상 포함됩니다"
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#B45309' }}>
+                        보관함 포함 (저장 조건 고정)
+                      </Text>
+                    </View>
+                  ) : includeArchivedInSearch ? (
                     <TouchableOpacity
                       style={[
                         styles.scopePill,
@@ -962,7 +974,7 @@ export const FullSearchResultsView: React.FC = () => {
                       </Text>
                       <X size={11} color="#B45309" />
                     </TouchableOpacity>
-                  )}
+                  ) : null}
                   {activeCategoryLabel && (
                     <TouchableOpacity
                       style={[

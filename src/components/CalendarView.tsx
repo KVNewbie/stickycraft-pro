@@ -488,24 +488,39 @@ export const CalendarView: React.FC = () => {
   );
 
   const handleQuickMoveChecklistDate = useCallback(
-    (note: Note, item: ChecklistItem, targetDateStr: string | null) => {
+    (
+      note: Note,
+      item: ChecklistItem,
+      targetDateStr: string | null,
+      preferredField?: 'scheduled' | 'due'
+    ) => {
       const lockState = getEffectiveLockState(notes, note);
       const isProtected = lockState.isProtected;
       const runMove = () => {
         if (targetDateStr === null) {
-          updateChecklistItemSchedule(note.id, item.id, {
-            scheduledDate: undefined,
-            dueDate: undefined,
-          });
-          showCalendarStatus(`할 일 '${item.text}' 날짜를 해제했습니다.`);
+          if (preferredField === 'scheduled') {
+            updateChecklistItemSchedule(note.id, item.id, { scheduledDate: undefined });
+            showCalendarStatus(`할 일 '${item.text}'의 실행 예정일을 해제했습니다.`);
+          } else if (preferredField === 'due') {
+            updateChecklistItemSchedule(note.id, item.id, { dueDate: undefined });
+            showCalendarStatus(`할 일 '${item.text}'의 마감일을 해제했습니다.`);
+          } else {
+            updateChecklistItemSchedule(note.id, item.id, {
+              scheduledDate: undefined,
+              dueDate: undefined,
+            });
+            showCalendarStatus(`할 일 '${item.text}' 날짜를 해제했습니다.`);
+          }
           return;
         }
         const patch =
-          item.dueDate && !item.scheduledDate
+          preferredField === 'due' || (item.dueDate && !item.scheduledDate && preferredField !== 'scheduled')
             ? { dueDate: targetDateStr }
             : { scheduledDate: targetDateStr };
         updateChecklistItemSchedule(note.id, item.id, patch);
-        showCalendarStatus(`할 일 '${item.text}' 일정을 ${targetDateStr}로 이동했습니다.`);
+        showCalendarStatus(
+          `할 일 '${item.text}' ${patch.dueDate ? '마감일' : '실행 예정일'}을 ${targetDateStr}로 이동했습니다.`
+        );
       };
       if (isProtected) {
         if (lockState.lockTarget) {
@@ -664,9 +679,24 @@ export const CalendarView: React.FC = () => {
     const lockState = getEffectiveLockState(notes, note);
     const isProtected = lockState.isProtected;
 
-    const moveTarget = (targetDateStr: string | null) => {
+    const entryDateField: 'scheduled' | 'due' | undefined =
+      entry.kind === 'checklist_item'
+        ? entry.dateRoleLabel?.includes('마감')
+          ? 'due'
+          : 'scheduled'
+        : undefined;
+
+    const moveTarget = (
+      targetDateStr: string | null,
+      overrideField?: 'scheduled' | 'due'
+    ) => {
       if (entry.kind === 'checklist_item' && checklistItem) {
-        handleQuickMoveChecklistDate(note, checklistItem, targetDateStr);
+        handleQuickMoveChecklistDate(
+          note,
+          checklistItem,
+          targetDateStr,
+          overrideField ?? entryDateField
+        );
       } else {
         handleQuickMoveNoteDate(note, targetDateStr);
       }
@@ -783,13 +813,39 @@ export const CalendarView: React.FC = () => {
               <Text style={styles.quickMoveBtnText}>{selectedCalendarDate}로</Text>
             </TouchableOpacity>
           )}
+          {entry.kind === 'checklist_item' &&
+            checklistItem?.scheduledDate &&
+            checklistItem?.dueDate && (
+              <>
+                <TouchableOpacity
+                  style={[styles.quickMoveBtn, styles.quickClearBtn]}
+                  onPress={() => moveTarget(null, 'scheduled')}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${checklistItem.text} 실행 예정일만 해제`}
+                >
+                  <Text style={styles.quickClearBtnText}>예정 해제</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.quickMoveBtn, styles.quickClearBtn]}
+                  onPress={() => moveTarget(null, 'due')}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${checklistItem.text} 마감일만 해제`}
+                >
+                  <Text style={styles.quickClearBtnText}>마감 해제</Text>
+                </TouchableOpacity>
+              </>
+            )}
           <TouchableOpacity
             style={[styles.quickMoveBtn, styles.quickClearBtn]}
-            onPress={() => moveTarget(null)}
+            onPress={() => moveTarget(null, entry.kind === 'checklist_item' && checklistItem?.scheduledDate && checklistItem?.dueDate ? undefined : entryDateField)}
             accessibilityRole="button"
             accessibilityLabel={`${note.title || '메모'} 일정 해제`}
           >
-            <Text style={styles.quickClearBtnText}>일정 해제</Text>
+            <Text style={styles.quickClearBtnText}>
+              {entry.kind === 'checklist_item' && checklistItem?.scheduledDate && checklistItem?.dueDate
+                ? '전체 해제'
+                : '일정 해제'}
+            </Text>
           </TouchableOpacity>
         </View>
       </View>

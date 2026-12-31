@@ -682,7 +682,7 @@ export const CanvasView: React.FC = () => {
     Array<{ id: string; title: string; x: number; y: number; h: number }> | null
   >(null);
   const [arrangeUndoSnapshot, setArrangeUndoSnapshot] = useState<
-    Array<{ id: string; x: number; y: number }> | null
+    Array<{ id: string; x: number; y: number; rotation?: number; zIndex?: number }> | null
   >(null);
   const [pendingZoneDelete, setPendingZoneDelete] = useState<{
     id: string;
@@ -1075,20 +1075,31 @@ export const CanvasView: React.FC = () => {
       id: n.id,
       x: n.canvasX ?? 50,
       y: n.canvasY ?? 50,
+      rotation: n.rotation ?? 0,
+      zIndex: n.zIndex ?? 0,
     }));
     setArrangeUndoSnapshot(snap);
-    arrangeCanvasNotes();
+    arrangeCanvasNotes(filteredNotes.map((n) => n.id));
     setArrangePreview(null);
     showBoardToast(`📐 카드 ${snap.length}장을 격자로 정렬했습니다. 필요 시 '정렬 되돌리기'를 누르세요.`);
   }, [filteredNotes, arrangeCanvasNotes, showBoardToast]);
 
   const handleUndoAutoArrange = useCallback(() => {
     if (!arrangeUndoSnapshot || arrangeUndoSnapshot.length === 0) return;
+    const snapMap = new Map(arrangeUndoSnapshot.map((it) => [it.id, it]));
+    const { updateNote } = useNoteStore.getState();
     for (const item of arrangeUndoSnapshot) {
       updateCanvasPosition(item.id, item.x, item.y);
+      const prev = snapMap.get(item.id);
+      if (prev && (prev.rotation !== undefined || prev.zIndex !== undefined)) {
+        updateNote(item.id, {
+          ...(prev.rotation !== undefined ? { rotation: prev.rotation } : {}),
+          ...(prev.zIndex !== undefined ? { zIndex: prev.zIndex } : {}),
+        });
+      }
     }
     setArrangeUndoSnapshot(null);
-    showBoardToast('↩️ 자동 정렬 이전 카드 위치로 되돌렸습니다.');
+    showBoardToast('↩️ 자동 정렬 이전 카드 위치·회전·순서로 되돌렸습니다.');
   }, [arrangeUndoSnapshot, updateCanvasPosition, showBoardToast]);
 
   // 118 · 보이는 카드들을 가로·세로 균등 간격으로 정렬 배치 (1단계 실행 취소 지원)

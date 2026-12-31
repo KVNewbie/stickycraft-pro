@@ -2999,12 +2999,22 @@ export async function buildExportedPdfBytes(params: ExportRealPdfParams): Promis
   return await pdfDoc.save();
 }
 
+export function sanitizeExportFileName(rawTitle?: string): string {
+  const cleaned = String(rawTitle || 'document')
+    .replace(/\.pdf$/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 80);
+  return `${cleaned || 'document'}.pdf`;
+}
+
 /**
  * pdf-lib를 사용하여 원문 텍스트와 필기·주석이 모두 반영된 실제 .pdf 파일을 다운로드(웹)하거나 시스템 공유 시트(모바일)로 공유합니다.
  */
 export async function exportDocumentToRealPdf(params: ExportRealPdfParams): Promise<boolean> {
   const pdfBytes = await buildExportedPdfBytes(params);
-  const safeName = (params.title || 'document').replace(/\.pdf$/i, '') + '.pdf';
+  const safeName = sanitizeExportFileName(params.title);
 
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
     const blob = new Blob([pdfBytes as any], { type: 'application/pdf' });
@@ -3020,7 +3030,8 @@ export async function exportDocumentToRealPdf(params: ExportRealPdfParams): Prom
   }
 
   try {
-    const fileUri = `${FileSystem.documentDirectory || ''}${safeName}`;
+    const uniquePrefix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}_`;
+    const fileUri = `${FileSystem.documentDirectory || ''}${uniquePrefix}${safeName}`;
     const base64Data = uint8ArrayToBase64(pdfBytes);
     await FileSystem.writeAsStringAsync(fileUri, base64Data, {
       encoding: FileSystem.EncodingType.Base64,

@@ -113,6 +113,7 @@ import {
 } from '../utils/pdfSourceLink';
 import {
   applyScopedFindReplace,
+  findMatchesWithOriginalIndices,
   convertTsvOrCsvToMarkdownTable,
   createDecisionHistoryEntry,
   expandQuickSnippetTrigger,
@@ -1347,19 +1348,11 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
     return found ? found.name : '내 메모';
   }, [boards, boardId]);
 
-  // 본문 검색 매치 목록 & N / M 탐색
+  // 본문 검색 매치 목록 & N / M 탐색 (유니코드 길이 변화 문자 İ 등에서도 원본 인덱스 정확 매핑)
   const searchMatches = useMemo(() => {
     const qRaw = searchQuery.trim();
     if (!qRaw || !content) return [] as Array<{ start: number; end: number }>;
-    const q = qRaw.toLowerCase();
-    const lower = content.toLowerCase();
-    const matches: Array<{ start: number; end: number }> = [];
-    let pos = 0;
-    while ((pos = lower.indexOf(q, pos)) !== -1) {
-      matches.push({ start: pos, end: pos + q.length });
-      pos += Math.max(1, q.length);
-    }
-    return matches;
+    return findMatchesWithOriginalIndices(content, qRaw, false);
   }, [content, searchQuery]);
   const searchMatchCount = searchMatches.length;
 

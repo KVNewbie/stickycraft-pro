@@ -498,7 +498,13 @@ export const Header: React.FC<HeaderProps> = ({ onOpenBackupModal }) => {
         onRequestClose={() => setIsAddBoardModalOpen(false)}
       >
         <View style={styles.modalOverlay}>
-          <View style={styles.modalCard} accessibilityViewIsModal role="dialog" aria-modal={true}>
+          <View
+            style={styles.modalCard}
+            accessibilityViewIsModal
+            role="dialog"
+            aria-modal={true}
+            accessibilityLabel={editingBoardId ? '보드 이름 및 아이콘 수정' : '새 보드 만들기'}
+          >
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
                 {editingBoardId ? '보드 이름 · 아이콘 수정' : '새 워크스페이스 보드 만들기'}
@@ -587,7 +593,13 @@ export const Header: React.FC<HeaderProps> = ({ onOpenBackupModal }) => {
             onRequestClose={() => setDeletingBoard(null)}
           >
             <View style={styles.modalOverlay}>
-              <View style={styles.modalCard} accessibilityViewIsModal role="dialog" aria-modal={true}>
+              <View
+            style={styles.modalCard}
+            accessibilityViewIsModal
+            role="dialog"
+            aria-modal={true}
+            accessibilityLabel={UI_MESSAGES.BOARD_DELETE_CONFIRM_TITLE}
+          >
                 <View style={styles.modalHeader}>
                   <Text style={styles.modalTitle}>{UI_MESSAGES.BOARD_DELETE_CONFIRM_TITLE}</Text>
                   <TouchableOpacity

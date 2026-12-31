@@ -621,7 +621,7 @@ interface NoteState {
   openCanvasWorkspace: (note?: Note | null, destinationBoardId?: string) => void;
   openPdfWorkspace: (note?: Note | null, destinationBoardId?: string) => void;
   closeDedicatedEditor: () => void;
-  arrangeCanvasNotes: () => void;
+  arrangeCanvasNotes: (targetNoteIds?: string[]) => void;
 
   // Modals
   openNewNoteEditor: (initialMode?: EditorMode | any, initialTabType?: EditorTab['type']) => void;
@@ -1290,6 +1290,7 @@ function triggerAutoBackupForState(
 
 const pendingFailedChangedIds = new Set<string>();
 const pendingFailedRemovedIds = new Set<string>();
+const pendingPrunePdfDocIds = new Set<string>();
 let pendingFailedReplaceAll = false;
 
 const persistNotes: typeof rawPersistNotes = (notes, options) => {
@@ -1307,6 +1308,16 @@ const persistNotes: typeof rawPersistNotes = (notes, options) => {
       } else {
         for (const id of attemptedChanged) pendingFailedChangedIds.delete(id);
         for (const id of attemptedRemoved) pendingFailedRemovedIds.delete(id);
+      }
+      if (
+        !pendingFailedReplaceAll &&
+        pendingFailedChangedIds.size === 0 &&
+        pendingFailedRemovedIds.size === 0 &&
+        pendingPrunePdfDocIds.size > 0
+      ) {
+        const docsToPrune = Array.from(pendingPrunePdfDocIds);
+        pendingPrunePdfDocIds.clear();
+        pruneUnreferencedPdfBinaries(useNoteStore.getState().notes, docsToPrune);
       }
       if (
         !pendingFailedReplaceAll &&
@@ -2486,10 +2497,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       ...(flashcardsChanged ? { flashcards: updatedFlashcards } : {}),
       ...uiPatch,
     });
-    // 메모 삭제가 저장소에 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리
+    // 메모 삭제가 저장소에 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리 (실패 시 재시도 큐에 보존 #107)
+    for (const docId of candidateDocIds) {
+      pendingPrunePdfDocIds.add(docId);
+    }
     persistNotes(updatedNotes, { removedIds: [id] })
       .then(() => {
         if (candidateDocIds.size > 0) {
+          for (const docId of candidateDocIds) pendingPrunePdfDocIds.delete(docId);
           pruneUnreferencedPdfBinaries(get().notes, candidateDocIds);
         }
       })
@@ -2535,10 +2550,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       ...(flashcardsChanged ? { flashcards: updatedFlashcards } : {}),
       ...uiPatch,
     });
-    // 휴지통 비우기 저장이 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리
+    // 휴지통 비우기 저장이 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리 (실패 시 재시도 큐에 보존 #107)
+    for (const docId of candidateDocIds) {
+      pendingPrunePdfDocIds.add(docId);
+    }
     persistNotes(updatedNotes, { removedIds: deletedIds })
       .then(() => {
         if (candidateDocIds.size > 0) {
+          for (const docId of candidateDocIds) pendingPrunePdfDocIds.delete(docId);
           pruneUnreferencedPdfBinaries(get().notes, candidateDocIds);
         }
       })
@@ -3243,12 +3262,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     persistNotes(updatedNotes, { changedIds: [id] }).catch(console.error);
   },
 
-  arrangeCanvasNotes: () => {
+  arrangeCanvasNotes: (targetNoteIds) => {
     const state = get();
+    const targetIdSet = Array.isArray(targetNoteIds) ? new Set(targetNoteIds) : null;
     const colBottomY = [40, 40, 40, 40];
     const arrangedIds: string[] = [];
     let idx = 0;
     const updatedNotes = state.notes.map((note) => {
+      if (targetIdSet && !targetIdSet.has(note.id)) return note;
       if (note.isDeleted || (note.isArchived && !state.filters.showArchived)) return note;
       if (state.activeBoardId !== 'all' && note.boardId !== state.activeBoardId) return note;
 
@@ -3272,6 +3293,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         zIndex: idx,
       };
     });
+    if (arrangedIds.length === 0) return;
     set({ notes: updatedNotes });
     persistNotes(updatedNotes, { changedIds: arrangedIds }).catch(console.error);
   },

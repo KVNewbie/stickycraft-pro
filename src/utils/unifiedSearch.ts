@@ -341,15 +341,48 @@ export function splitHighlightSegments(
   const tokens = tokenizeSearchQuery(query).filter((t) => !isChoseongOnlyToken(t));
   if (tokens.length === 0) return [{ text: safeText, highlight: false }];
 
-  const lowerText = normalizeKoreanText(safeText);
+  // NFC 정규화 및 소프트 하이픈·제로폭 문자 제거 후에도 원본 UTF-16 인덱스가 밀리지 않도록 오프셋 맵 생성 (#039)
+  let lowerText = '';
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  let i = 0;
+  while (i < safeText.length) {
+    // 연속 분해형 한글(NFD) 등을 포함하는 그래핌/NFC 단위 처리를 위해 다음 기본 문자 전까지 묶음
+    const cp = safeText.codePointAt(i)!;
+    let end = i + (cp > 0xffff ? 2 : 1);
+    while (end < safeText.length) {
+      const nextCp = safeText.codePointAt(end)!;
+      // 한글 자모(U+1161..U+11FF) 또는 결합 문자(U+0300..U+036F)는 앞 문자와 함께 정규화
+      if (
+        (nextCp >= 0x1161 && nextCp <= 0x11ff) ||
+        (nextCp >= 0x0300 && nextCp <= 0x036f)
+      ) {
+        end += nextCp > 0xffff ? 2 : 1;
+      } else {
+        break;
+      }
+    }
+    const cluster = safeText.slice(i, end);
+    const normCluster = normalizeKoreanText(cluster);
+    for (let k = 0; k < normCluster.length; k++) {
+      origStarts.push(i);
+      origEnds.push(end);
+    }
+    lowerText += normCluster;
+    i = end;
+  }
+
   const ranges: Array<[number, number]> = [];
   for (const tok of tokens) {
     let cursor = 0;
     while (cursor < lowerText.length) {
       const idx = lowerText.indexOf(tok, cursor);
       if (idx < 0) break;
-      ranges.push([idx, idx + tok.length]);
-      cursor = idx + tok.length;
+      const endIdx = idx + tok.length;
+      if (origStarts[idx] !== undefined && origEnds[endIdx - 1] !== undefined) {
+        ranges.push([origStarts[idx], origEnds[endIdx - 1]]);
+      }
+      cursor = endIdx;
     }
   }
   if (ranges.length === 0) return [{ text: safeText, highlight: false }];

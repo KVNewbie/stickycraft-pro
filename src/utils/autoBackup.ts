@@ -19,6 +19,7 @@ import {
   NOTE_SCHEMA_VERSION,
 } from '../types/note';
 import { PortablePdfBinaryEntry, base64ToUint8Array } from './pdfEngine';
+import { withCrossTabStorageLock } from './notePersistence';
 
 export const STORAGE_KEY_AUTOBACKUPS = '@stickycraft_autobackups_v1';
 export const STORAGE_KEY_AUTOBACKUP_ENABLED = '@stickycraft_autobackup_enabled_v1';
@@ -166,46 +167,48 @@ async function writeSnapshotNow(
           data: JSON.stringify(fullPayload),
         };
 
-        const existingJson = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUPS);
-        let list: BackupSnapshotMeta[] = [];
-        if (existingJson) {
-          try {
-            const parsed = JSON.parse(existingJson);
-            if (Array.isArray(parsed)) {
-              list = parsed;
+        await withCrossTabStorageLock(async () => {
+          const existingJson = await AsyncStorage.getItem(STORAGE_KEY_AUTOBACKUPS);
+          let list: BackupSnapshotMeta[] = [];
+          if (existingJson) {
+            try {
+              const parsed = JSON.parse(existingJson);
+              if (Array.isArray(parsed)) {
+                list = parsed;
+              }
+            } catch {
+              // 손상된 스냅샷 기록은 빈 배열로 안전 복구
+              list = [];
             }
-          } catch {
-            // 손상된 스냅샷 기록은 빈 배열로 안전 복구
-            list = [];
           }
-        }
 
-        // 동일 내용의 스냅샷을 반복 저장해 이전 정상 복원점을 밀어내지 않도록 timestamp 제외 후 중복 제거
-        const stripVolatileMeta = (raw: string): string =>
-          raw.replace(/"timestamp":\d+,?/, '');
-        const latestExisting = list[0];
-        const isDuplicateLatest =
-          !forceEvenIfDisabled &&
-          Boolean(latestExisting) &&
-          latestExisting.noteCount === newSnapshot.noteCount &&
-          stripVolatileMeta(latestExisting.data) === stripVolatileMeta(newSnapshot.data);
+          // 동일 내용의 스냅샷을 반복 저장해 이전 정상 복원점을 밀어내지 않도록 timestamp 제외 후 중복 제거
+          const stripVolatileMeta = (raw: string): string =>
+            raw.replace(/"timestamp":\d+,?/, '');
+          const latestExisting = list[0];
+          const isDuplicateLatest =
+            !forceEvenIfDisabled &&
+            Boolean(latestExisting) &&
+            latestExisting.noteCount === newSnapshot.noteCount &&
+            stripVolatileMeta(latestExisting.data) === stripVolatileMeta(newSnapshot.data);
 
-        if (isDuplicateLatest) {
-          return;
-        }
+          if (isDuplicateLatest) {
+            return;
+          }
 
-        // 최신 순으로 추가하고 최대 5개 유지
-        list = [newSnapshot, ...list.slice(0, MAX_SNAPSHOTS - 1)];
+          // 최신 순으로 추가하고 최대 5개 유지
+          list = [newSnapshot, ...list.slice(0, MAX_SNAPSHOTS - 1)];
 
-        try {
-          await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list));
-        } catch {
           try {
-            await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 2)));
+            await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list));
           } catch {
-            await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 1)));
+            try {
+              await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 2)));
+            } catch {
+              await AsyncStorage.setItem(STORAGE_KEY_AUTOBACKUPS, JSON.stringify(list.slice(0, 1)));
+            }
           }
-        }
+        });
       } catch (e) {
         if (forceEvenIfDisabled) throw e;
         console.warn('Auto backup snapshot error:', e);

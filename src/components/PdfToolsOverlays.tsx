@@ -138,8 +138,12 @@ export const PdfCommandPaletteModal: React.FC<PdfCommandPaletteModalProps> = Rea
       if (!visible || Platform.OS !== 'web' || typeof window === 'undefined') return;
       const onKeyDown = (e: KeyboardEvent) => {
         if ((e as any).isComposing || (e as any).keyCode === 229) return;
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (
+          (e.ctrlKey || e.metaKey) &&
+          (e.key?.toLowerCase() === 'k' || e.code === 'KeyK')
+        ) {
           e.preventDefault();
+          e.stopImmediatePropagation?.();
           e.stopPropagation();
           onClose();
           return;
@@ -161,8 +165,8 @@ export const PdfCommandPaletteModal: React.FC<PdfCommandPaletteModalProps> = Rea
           }
         }
       };
-      window.addEventListener('keydown', onKeyDown);
-      return () => window.removeEventListener('keydown', onKeyDown);
+      window.addEventListener('keydown', onKeyDown, true);
+      return () => window.removeEventListener('keydown', onKeyDown, true);
     }, [visible, filtered, selectedIdx, onClose]);
 
     const categoryColors: Record<PdfCommandCategory, { bg: string; fg: string }> = {
@@ -1992,7 +1996,22 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
             nextContent = nextSpans.map((s) => s.text).join(' ');
           }
           if (filterHeadersFooters && nextContent) {
+            const beforeLines = nextContent;
             nextContent = filterHeaderFooterLines(nextContent, ignoreHeaderPattern);
+            // 제거된 머리말/꼬리말 줄과 일치하는 OCR 스팬도 함께 제외 (#095)
+            if (Array.isArray(nextSpans) && nextContent !== beforeLines) {
+              const keptSet = new Set(
+                nextContent.split(/\r?\n/).map((ln) => ln.trim()).filter(Boolean)
+              );
+              const removedLines = beforeLines
+                .split(/\r?\n/)
+                .map((ln) => ln.trim())
+                .filter((ln) => ln && !keptSet.has(ln));
+              if (removedLines.length > 0) {
+                const removedSet = new Set(removedLines);
+                nextSpans = nextSpans.filter((sp) => !removedSet.has((sp.text || '').trim()));
+              }
+            }
           }
           if (useGlossaryCorrection && glossary.length > 0) {
             const fixed = applyOcrGlossaryCorrections(nextContent, glossary);

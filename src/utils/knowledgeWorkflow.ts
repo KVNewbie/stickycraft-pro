@@ -1269,6 +1269,58 @@ export function convertTsvOrCsvToMarkdownTable(raw: string): string {
 }
 
 /**
+ * 대소문자 무시 검색 시 터키어 'İ' 등 길이 변화가 생기는 문자에서도
+ * 원본 문자열의 정확한 UTF-16 [start, end] 인덱스를 반환합니다.
+ */
+export function findMatchesWithOriginalIndices(
+  content: string,
+  findText: string,
+  caseSensitive = false
+): Array<{ start: number; end: number }> {
+  if (!content || !findText) return [];
+  const matches: Array<{ start: number; end: number }> = [];
+  if (caseSensitive) {
+    let pos = 0;
+    while ((pos = content.indexOf(findText, pos)) !== -1) {
+      matches.push({ start: pos, end: pos + findText.length });
+      pos += Math.max(1, findText.length);
+    }
+    return matches;
+  }
+
+  const targetLower = findText.toLowerCase();
+  if (!targetLower) return [];
+  // 코드 포인트별로 원문 시작/끝 오프셋을 기록하여 길이 변화(İ -> i̇)가 있어도 오프셋 밀림 방지
+  let lowered = '';
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  let i = 0;
+  while (i < content.length) {
+    const cp = content.codePointAt(i)!;
+    const chLen = cp > 0xffff ? 2 : 1;
+    const ch = content.slice(i, i + chLen);
+    const chLower = ch.toLowerCase();
+    for (let k = 0; k < chLower.length; k++) {
+      origStarts.push(i);
+      origEnds.push(i + chLen);
+    }
+    lowered += chLower;
+    i += chLen;
+  }
+
+  let pos = 0;
+  while ((pos = lowered.indexOf(targetLower, pos)) !== -1) {
+    const endPos = pos + targetLower.length;
+    matches.push({
+      start: origStarts[pos],
+      end: origEnds[endPos - 1],
+    });
+    pos += Math.max(1, targetLower.length);
+  }
+  return matches;
+}
+
+/**
  * 110 · 지정 범위 내 찾아 바꾸기 (전체 / 선택 구간 / 현재 문단)
  */
 export function applyScopedFindReplace(params: {
@@ -1278,13 +1330,26 @@ export function applyScopedFindReplace(params: {
   scope: 'all' | 'selection' | 'paragraph';
   selection?: { start: number; end: number };
   cursorOffset?: number;
+  caseSensitive?: boolean;
 }): { nextContent: string; replacedCount: number } {
-  const { content, findText, replaceText, scope, selection, cursorOffset = 0 } = params;
+  const {
+    content,
+    findText,
+    replaceText,
+    scope,
+    selection,
+    cursorOffset = 0,
+    caseSensitive = false,
+  } = params;
   if (!findText) return { nextContent: content, replacedCount: 0 };
 
   let start = 0;
   let end = content.length;
-  if (scope === 'selection' && selection && selection.end > selection.start) {
+  if (scope === 'selection') {
+    if (!selection || selection.end <= selection.start) {
+      // 선택영역 모드에서 선택이 비어 있으면 전체 치환하지 않고 안전하게 중단 (#016)
+      return { nextContent: content, replacedCount: 0 };
+    }
     start = Math.max(0, selection.start);
     end = Math.min(content.length, selection.end);
   } else if (scope === 'paragraph') {
@@ -1296,17 +1361,20 @@ export function applyScopedFindReplace(params: {
   }
 
   const targetSlice = content.slice(start, end);
-  let replacedCount = 0;
-  const replacedSlice = targetSlice.split(findText).reduce((acc, part, idx) => {
-    if (idx === 0) return part;
-    replacedCount++;
-    return acc + replaceText + part;
-  }, '');
+  const matches = findMatchesWithOriginalIndices(targetSlice, findText, caseSensitive);
+  if (matches.length === 0) return { nextContent: content, replacedCount: 0 };
 
-  if (replacedCount === 0) return { nextContent: content, replacedCount: 0 };
+  let replacedSlice = '';
+  let cursor = 0;
+  for (const m of matches) {
+    replacedSlice += targetSlice.slice(cursor, m.start) + replaceText;
+    cursor = m.end;
+  }
+  replacedSlice += targetSlice.slice(cursor);
+
   return {
     nextContent: content.slice(0, start) + replacedSlice + content.slice(end),
-    replacedCount,
+    replacedCount: matches.length,
   };
 }
 

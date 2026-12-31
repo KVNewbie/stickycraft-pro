@@ -3797,7 +3797,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
   };
 
   // Adobe Acrobat 스타일 PDF 분할 및 추출 (첨부 사진·회전·필기·주석·목차를 새 문서에 모두 보존)
-  const handleSplitPages = (
+  const handleSplitPages = async (
     selectedPageNums: number[],
     removeOriginalPages: boolean,
     newDocTitle: string
@@ -3839,7 +3839,8 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
       checklist: [],
       tags: ['PDF', '분할문서'],
       isPinned: false,
-      isLocked: false,
+      isLocked: Boolean(initialNote?.isLocked),
+      ...(initialNote?.isLocked && initialNote?.lockPin ? { lockPin: initialNote.lockPin } : {}),
       strokes: extractedState.strokes,
       textBoxes: extractedState.textBoxes,
       audioNotes: extractedState.audioNotes,
@@ -3867,6 +3868,12 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
     });
 
     if (remainingState) {
+      await waitForNotesWrite();
+      if (useNoteStore.getState().storageSaveError) {
+        setExportToastMessage('⚠️ 추출 문서 저장에 실패해 원본 문서를 그대로 유지했습니다.');
+        setTimeout(() => setExportToastMessage(null), 3200);
+        return;
+      }
       applyOrganizeState(remainingState, 1);
       setPdfWorkspaceTab('organize');
       setExportToastMessage(
@@ -4150,8 +4157,8 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
           pageTemplates,
           pageRotations,
           pdfPages,
-          strokes: strokesRef.current,
-          textBoxes,
+          strokes: strokesRef.current.filter((s) => !s.layerId || !hiddenLayerIds.has(s.layerId)),
+          textBoxes: textBoxes.filter((tb) => !tb.layerId || !hiddenLayerIds.has(tb.layerId)),
           stamps: pdfStamps,
           redactions: pdfRedactions,
           pageImages,
@@ -4161,7 +4168,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
           meta: pdfMeta,
           pdfOutline,
           pageMargins: pdfPageMargins,
-          pageHighlights: pdfHighlights,
+          pageHighlights: pdfHighlights.filter((hl) => !hl.layerId || !hiddenLayerIds.has(hl.layerId)),
         });
         setExportToastMessage(null);
       } catch (err) {
@@ -4320,8 +4327,8 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         pageTemplates,
         pageRotations,
         pdfPages,
-        strokes: strokesRef.current,
-        textBoxes,
+        strokes: strokesRef.current.filter((s) => !s.layerId || !hiddenLayerIds.has(s.layerId)),
+        textBoxes: textBoxes.filter((tb) => !tb.layerId || !hiddenLayerIds.has(tb.layerId)),
         stamps: pdfStamps,
         redactions: pdfRedactions,
         pageImages,
@@ -4331,7 +4338,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         meta: pdfMeta,
         pdfOutline,
         pageMargins: pdfPageMargins,
-        pageHighlights: pdfHighlights,
+        pageHighlights: pdfHighlights.filter((hl) => !hl.layerId || !hiddenLayerIds.has(hl.layerId)),
       });
       if (ok) {
         const cleanedPages = getUnredactedNotePdfPages(

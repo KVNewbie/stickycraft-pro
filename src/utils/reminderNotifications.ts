@@ -329,6 +329,69 @@ function buildReminderNotificationCopy(
   };
 }
 
+function advanceRepeatDateToFuture(
+  rem: ReminderInfo,
+  parseScheduledDate: (reminder?: ReminderInfo) => Date | null,
+  nowMs: number
+): Date | null {
+  const repeat = rem.repeat || 'none';
+  if (repeat === 'none') return null;
+  const anchorRem: ReminderInfo = {
+    ...rem,
+    date: rem.baseDate || rem.date,
+    time: rem.baseTime ?? rem.time,
+  };
+  const base = parseScheduledDate(anchorRem);
+  if (!base) return null;
+  if (base.getTime() > nowMs) return base;
+
+  const hh = base.getHours();
+  const mm = base.getMinutes();
+  const ss = base.getSeconds();
+  const ms = base.getMilliseconds();
+
+  // O(1) 산술 계산으로 450일 이상 지난 반복 알림도 루프 상한 없이 다음 미래 회차를 반환 (#133)
+  if (repeat === 'daily') {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const steps = Math.floor((nowMs - base.getTime()) / dayMs) + 1;
+    const next = new Date(base.getTime());
+    next.setDate(next.getDate() + steps);
+    next.setHours(hh, mm, ss, ms);
+    if (next.getTime() <= nowMs) next.setDate(next.getDate() + 1);
+    return next;
+  }
+  if (repeat === 'weekly') {
+    const weekMs = 7 * 24 * 60 * 60 * 1000;
+    const steps = Math.floor((nowMs - base.getTime()) / weekMs) + 1;
+    const next = new Date(base.getTime());
+    next.setDate(next.getDate() + steps * 7);
+    next.setHours(hh, mm, ss, ms);
+    if (next.getTime() <= nowMs) next.setDate(next.getDate() + 7);
+    return next;
+  }
+  if (repeat === 'monthly') {
+    const anchorDay = resolveAnchorDayOfMonth(rem, base);
+    const nowDate = new Date(nowMs);
+    let y = nowDate.getFullYear();
+    let m = nowDate.getMonth();
+    const buildMonthDate = (yy: number, mmIdx: number) => {
+      const lastDay = new Date(yy, mmIdx + 1, 0).getDate();
+      return new Date(yy, mmIdx, Math.min(anchorDay, lastDay), hh, mm, ss, ms);
+    };
+    let candidate = buildMonthDate(y, m);
+    if (candidate.getTime() <= nowMs) {
+      m += 1;
+      if (m > 11) {
+        m = 0;
+        y += 1;
+      }
+      candidate = buildMonthDate(y, m);
+    }
+    return candidate.getTime() > nowMs ? candidate : null;
+  }
+  return null;
+}
+
 export function formatNextReminderTrigger(
   reminder: ReminderInfo | undefined | null,
   parseScheduledDate: (reminder?: ReminderInfo) => Date | null
@@ -339,9 +402,24 @@ export function formatNextReminderTrigger(
   const effectiveReminder: ReminderInfo = reminder.time
     ? reminder
     : { ...reminder, time: '09:00' };
-  const scheduled = parseScheduledDate(effectiveReminder);
+  let scheduled = parseScheduledDate(effectiveReminder);
   if (!scheduled) {
     return { timestamp: null, label: null, relativeLabel: null };
+  }
+  // 지난 반복 회차라면 실제 OS 예약과 동일한 다음 미래 회차를 표시 (#131)
+  if (
+    effectiveReminder.repeat &&
+    effectiveReminder.repeat !== 'none' &&
+    scheduled.getTime() <= Date.now()
+  ) {
+    const nextFuture = advanceRepeatDateToFuture(
+      effectiveReminder,
+      parseScheduledDate,
+      Date.now()
+    );
+    if (nextFuture) {
+      scheduled = nextFuture;
+    }
   }
   const ts = scheduled.getTime();
   const baseLabel = reminder.time
@@ -581,36 +659,7 @@ async function syncNoteReminderScheduleInner(
   const resolveNextFutureAnchor = (
     rem: ReminderInfo,
     nowMs: number
-  ): Date | null => {
-    const anchorRem: ReminderInfo = {
-      ...rem,
-      date: rem.baseDate || rem.date,
-      time: rem.baseTime ?? rem.time,
-    };
-    const base = parseScheduledDate(anchorRem);
-    if (!base) return null;
-    const candidate = new Date(base.getTime());
-    const anchorDay = resolveAnchorDayOfMonth(rem, base);
-    let guard = 0;
-    while (candidate.getTime() <= nowMs && guard < 400) {
-      guard += 1;
-      if (repeat === 'daily') {
-        candidate.setDate(candidate.getDate() + 1);
-      } else if (repeat === 'weekly') {
-        candidate.setDate(candidate.getDate() + 7);
-      } else if (repeat === 'monthly') {
-        const targetYear = candidate.getFullYear();
-        const targetMonth = candidate.getMonth() + 1;
-        const nextY = targetYear + Math.floor(targetMonth / 12);
-        const nextM = targetMonth % 12;
-        const lastDay = new Date(nextY, nextM + 1, 0).getDate();
-        candidate.setFullYear(nextY, nextM, Math.min(anchorDay, lastDay));
-      } else {
-        return null;
-      }
-    }
-    return candidate.getTime() > nowMs ? candidate : null;
-  };
+  ): Date | null => advanceRepeatDateToFuture(rem, parseScheduledDate, nowMs);
 
   const rawScheduledDate = parseScheduledDate(note.reminder);
   const rawMsUntil = rawScheduledDate ? rawScheduledDate.getTime() - Date.now() : null;

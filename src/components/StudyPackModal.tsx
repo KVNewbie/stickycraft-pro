@@ -462,20 +462,35 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                     <Text style={styles.sectionHeading}>
                       구성된 학습 순서 ({draftItems.length}건)
                     </Text>
-                    {draftItems.map((it, idx) => (
+                    {draftItems.map((it, idx) => {
+                      const srcNote = notes.find((n) => n.id === it.noteId);
+                      const isDraftProtected = srcNote
+                        ? getEffectiveLockState(notes, srcNote).isProtected
+                        : false;
+                      const safeDraftTitle = isDraftProtected
+                        ? `🔒 비밀번호로 보호된 자료${
+                            it.kind === 'pdf_range' && it.startPage && it.endPage
+                              ? ` (P.${it.startPage}~${it.endPage})`
+                              : ''
+                          }`
+                        : it.title;
+                      return (
                       <View key={`${it.noteId}_${idx}`} style={styles.draftItemRow}>
                         <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#0F172A', flex: 1 }}>
-                          {idx + 1}. {it.title}
+                          {idx + 1}. {safeDraftTitle}
                         </Text>
                         <TouchableOpacity
                           onPress={() =>
                             setDraftItems((prev) => prev.filter((_, i) => i !== idx))
                           }
+                          accessibilityRole="button"
+                          accessibilityLabel={`${safeDraftTitle} 초안에서 제거`}
                         >
                           <Trash2 size={13} color="#EF4444" />
                         </TouchableOpacity>
                       </View>
-                    ))}
+                      );
+                    })}
                     <TouchableOpacity
                       style={styles.createConfirmBtn}
                       onPress={handleCreatePack}
@@ -834,23 +849,30 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                         .filter((n): n is Note => Boolean(n));
                       return (
                         <View style={{ gap: 4, marginTop: 4 }}>
-                          {linkedNotes.map((ln) => (
+                          {linkedNotes.map((ln) => {
+                            const isErrNoteProtected = getEffectiveLockState(notes, ln).isProtected;
+                            const safeErrTitle = isErrNoteProtected
+                              ? '비밀번호로 보호된 오답 노트'
+                              : ln.title || ln.pdfName || '제목 없는 오답 노트';
+                            return (
                             <TouchableOpacity
                               key={`err_src_${ln.id}`}
                               testID={`studypack-error-note-${ln.id}`}
                               style={styles.errorSourceItem}
                               onPress={() => handleOpenAnySourceNote(ln, ln.lastReadPage || 1)}
                               accessibilityRole="button"
-                              accessibilityLabel={`오답 원본 ${ln.title || '메모'} 바로 열기`}
+                              accessibilityLabel={`오답 원본 ${safeErrTitle} 바로 열기`}
                             >
                               <Text style={{ fontSize: 11, fontWeight: '700', color: '#7F1D1D', flex: 1 }} numberOfLines={1}>
-                                📄 {ln.title || ln.pdfName || '제목 없는 오답 노트'}
+                                {isErrNoteProtected ? '🔒 ' : '📄 '}
+                                {safeErrTitle}
                               </Text>
                               <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#DC2626' }}>
                                 바로 열기 ↗
                               </Text>
                             </TouchableOpacity>
-                          ))}
+                            );
+                          })}
                         </View>
                       );
                     })()}
