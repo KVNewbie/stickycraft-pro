@@ -40,6 +40,14 @@ import { UI_MESSAGES } from '../constants/uiMessages';
 import { getUnredactedPdfPageText, getUnredactedTextBoxes } from './pdfRedaction';
 import { drawRichTextBoxOnCanvas2D } from './richTextFormatting';
 import { computeEffectivePageGeometry, resolvePageMarginConfig } from './pdfMarginExport';
+import {
+  PdfOcrFontExportStatus,
+  filterTextForFontCharSet,
+  hasNonWinAnsiText,
+  loadKoreanPdfFontBytes,
+  loadPdfFontkit,
+} from './koreanPdfFont';
+export type { PdfOcrFontExportStatus } from './koreanPdfFont';
 
 let cachedPdfJs: any = null;
 
@@ -2396,6 +2404,7 @@ export interface ExportRealPdfParams {
   pdfOutline?: PdfOutlineItem[];
   pageMargins?: Record<number, PdfPageMarginConfig>;
   pageHighlights?: PdfTextHighlightRect[];
+  onOcrFontStatus?: (status: PdfOcrFontExportStatus) => void;
 }
 
 /**
@@ -2482,16 +2491,19 @@ export function writePdfOutlinesToDoc(pdfDoc: any, outlines?: PdfOutlineItem[]):
 }
 
 /**
- * 스캔 PDF OCR로 인식된 WinAnsi 검색 토큰을 투명(opacity: 0) 텍스트 레이어로 기록합니다.
- * - 가림 영역(redactions)과 겹치는 단어는 제외하며 한글 등 비-WinAnsi 글자는 안전하게 건너뜁니다.
+ * 스캔 PDF OCR로 인식된 검색 토큰(한글/CJK 포함)을 투명(opacity: 0) 텍스트 레이어로 기록합니다.
+ * - 가림 영역(redactions)과 겹치는 단어는 제외합니다.
+ * - 한글 등 비-WinAnsi 글자는 NanumGothic 서브셋 폰트로 기록하며, 폰트 로드 실패 시 WinAnsi 토큰만 안전 기록합니다.
  */
 function drawInvisibleOcrTextOnPdfPage(
   pdfPage: any,
   pageData: PdfPageData | null,
   pageRedactions: PdfRedactionRect[],
   helveticaFont: any,
+  koreanFontBundle: { font: any; charSet: Set<number> | null } | null,
   workspaceW: number,
   workspaceH: number,
+  stats: PdfOcrFontExportStatus,
   targetRect?: {
     contentPdfW: number;
     contentPdfH: number;
@@ -2521,12 +2533,31 @@ function drawInvisibleOcrTextOnPdfPage(
     );
     if (isRedacted) continue;
 
-    // StandardFonts.Helvetica WinAnsi 인코딩 가능 문자열만 안전 추출
-    const winAnsiText = String(span.text)
-      .replace(/[^\x20-\x7E\xA0-\xFF]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!winAnsiText) continue;
+    const rawText = String(span.text);
+    const containsNonWinAnsi = hasNonWinAnsiText(rawText);
+    let drawTextStr = '';
+    let fontToUse = helveticaFont;
+
+    if (containsNonWinAnsi && koreanFontBundle?.font) {
+      const filtered = filterTextForFontCharSet(rawText, koreanFontBundle.charSet);
+      drawTextStr = filtered.text;
+      fontToUse = koreanFontBundle.font;
+      stats.droppedUnsupportedGlyphs += filtered.droppedChars;
+      if (!drawTextStr) {
+        stats.skippedNonAsciiSpans += 1;
+        continue;
+      }
+    } else {
+      if (containsNonWinAnsi) {
+        stats.skippedNonAsciiSpans += 1;
+      }
+      // StandardFonts.Helvetica WinAnsi 인코딩 가능 문자열만 안전 추출
+      drawTextStr = rawText
+        .replace(/[^\x20-\x7E\xA0-\xFF]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!drawTextStr) continue;
+    }
 
     const xPt = Math.max(0, Math.min(pdfW - 4, (span.nx || 0) * pdfW));
     const nh = Math.max(0.01, span.nh || 0.015);
@@ -2535,15 +2566,21 @@ function drawInvisibleOcrTextOnPdfPage(
     const fontSize = Math.max(4, Math.min(48, hPt * 0.85));
 
     try {
-      pdfPage.drawText(winAnsiText, {
+      pdfPage.drawText(drawTextStr, {
         x: xPt,
         y: yPt,
         size: fontSize,
-        font: helveticaFont,
+        font: fontToUse,
         color: rgb(0, 0, 0),
         opacity: 0,
       });
+      if (containsNonWinAnsi && koreanFontBundle?.font) {
+        stats.embeddedNonAsciiSpans += 1;
+      }
     } catch {
+      if (containsNonWinAnsi && koreanFontBundle?.font) {
+        stats.skippedNonAsciiSpans += 1;
+      }
       // 인코딩 불가능한 예외 문자는 내보내기 전체를 중단시키지 않고 건너뜀
     }
   }
@@ -2629,6 +2666,44 @@ export async function buildExportedPdfBytes(params: ExportRealPdfParams): Promis
       cachedHelveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
     }
     return cachedHelveticaFont;
+  };
+  let koreanFontAttempted = false;
+  let cachedKoreanFontBundle: { font: any; charSet: Set<number> | null } | null = null;
+  const ocrFontStatus: PdfOcrFontExportStatus = {
+    embeddedNonAsciiSpans: 0,
+    skippedNonAsciiSpans: 0,
+    droppedUnsupportedGlyphs: 0,
+    usedKoreanFont: false,
+  };
+  const getKoreanFontBundleForPage = async (pageData: PdfPageData | null) => {
+    const needsKorean = Boolean(
+      pageData?.textItems?.some((sp) => sp?.text && hasNonWinAnsiText(sp.text))
+    );
+    if (!needsKorean) return null;
+    if (!koreanFontAttempted) {
+      koreanFontAttempted = true;
+      const [fontkit, fontBytes] = await Promise.all([
+        loadPdfFontkit(),
+        loadKoreanPdfFontBytes(),
+      ]);
+      if (fontkit && fontBytes) {
+        try {
+          pdfDoc.registerFontkit(fontkit);
+          const font = await pdfDoc.embedFont(fontBytes, { subset: true });
+          const rawCharSet =
+            typeof font.getCharacterSet === 'function' ? font.getCharacterSet() : null;
+          cachedKoreanFontBundle = {
+            font,
+            charSet: Array.isArray(rawCharSet) ? new Set<number>(rawCharSet) : null,
+          };
+          ocrFontStatus.usedKoreanFont = true;
+        } catch (err) {
+          console.warn('Korean PDF font embed failed, falling back to WinAnsi:', err);
+          cachedKoreanFontBundle = null;
+        }
+      }
+    }
+    return cachedKoreanFontBundle;
   };
   const getLoadedSourceDoc = async (sourceDocId?: string) => {
     if (!sourceDocId) return null;
@@ -2823,13 +2898,16 @@ export async function buildExportedPdfBytes(params: ExportRealPdfParams): Promis
 
       if (pageData?.ocrApplied && Array.isArray(pageData.textItems) && pageData.textItems.length > 0) {
         const hFont = await getHelveticaFont();
+        const kFontBundle = await getKoreanFontBundleForPage(pageData);
         drawInvisibleOcrTextOnPdfPage(
           pdfPage,
           pageData,
           effectiveRedactions,
           hFont,
+          kFontBundle,
           baseUiW,
           baseUiH,
+          ocrFontStatus,
           { contentPdfW: pdfW, contentPdfH: pdfH, offsetYPt: extraBottomPt }
         );
       }
@@ -2973,13 +3051,16 @@ export async function buildExportedPdfBytes(params: ExportRealPdfParams): Promis
       pageData.textItems.length > 0
     ) {
       const hFont = await getHelveticaFont();
+      const kFontBundle = await getKoreanFontBundleForPage(pageData);
       drawInvisibleOcrTextOnPdfPage(
         pdfPage,
         pageData,
         effectiveRedactions,
         hFont,
+        kFontBundle,
         baseUiW,
         baseUiH,
+        ocrFontStatus,
         {
           contentPdfW,
           contentPdfH,
@@ -2996,6 +3077,7 @@ export async function buildExportedPdfBytes(params: ExportRealPdfParams): Promis
   }
 
   writePdfOutlinesToDoc(pdfDoc, params.pdfOutline);
+  params.onOcrFontStatus?.(ocrFontStatus);
   return await pdfDoc.save();
 }
 

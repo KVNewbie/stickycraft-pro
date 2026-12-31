@@ -220,7 +220,7 @@ import {
   isPdfBinarySessionOnly,
   getPdfBinary,
   persistPdfBinary,
-  countNonWinAnsiOcrSpans,
+  PdfOcrFontExportStatus,
   PdfPasswordError,
   PdfInputSource,
 } from '../utils/pdfEngine';
@@ -4317,6 +4317,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
     const outName = `${(title || 'StickyCraft_Document').replace(/\.pdf$/i, '')}.pdf`;
     setExportToastMessage('⏳ 실제 PDF(.pdf) 문서를 합성하여 생성하는 중...');
     try {
+      let ocrFontStatus: PdfOcrFontExportStatus | null = null;
       const ok = await exportDocumentToRealPdf({
         title: title || 'StickyCraft_Document.pdf',
         totalPages,
@@ -4340,6 +4341,9 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         pdfOutline,
         pageMargins: pdfPageMargins,
         pageHighlights: pdfHighlights.filter((hl) => !hl.layerId || !hiddenLayerIds.has(hl.layerId)),
+        onOcrFontStatus: (status) => {
+          ocrFontStatus = status;
+        },
       });
       if (ok) {
         const cleanedPages = getUnredactedNotePdfPages(
@@ -4355,17 +4359,24 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
           pageCount: totalPages,
         });
       }
-      const skippedNonAsciiSpans = ok ? countNonWinAnsiOcrSpans(pdfPages) : 0;
+      const status = ocrFontStatus as PdfOcrFontExportStatus | null;
+      let ocrSuffix = '';
+      if (ok && status) {
+        if (status.embeddedNonAsciiSpans > 0) {
+          ocrSuffix = ` · 한글 검색 레이어 ${status.embeddedNonAsciiSpans}건 포함(NanumGothic)`;
+        }
+        if (status.skippedNonAsciiSpans > 0) {
+          ocrSuffix += ` · 미지원 문자/폰트 로드 실패 ${status.skippedNonAsciiSpans}건 제외`;
+        } else if (status.droppedUnsupportedGlyphs > 0) {
+          ocrSuffix += ` · 미지원 기호 ${status.droppedUnsupportedGlyphs}자 제외`;
+        }
+      }
       setExportToastMessage(
         ok
-          ? `📄 '${outName}' 실제 PDF 저장 완료! (먹칠 ${pdfRedactions.length}건 사후 검증 완료)${
-              skippedNonAsciiSpans > 0
-                ? ` · 참고: 한글/비영문 OCR 스팬 ${skippedNonAsciiSpans}건은 현재 투명 검색 텍스트 레이어에서 제외됨`
-                : ''
-            }`
+          ? `📄 '${outName}' 실제 PDF 저장 완료! (먹칠 ${pdfRedactions.length}건 사후 검증 완료)${ocrSuffix}`
           : '⚠️ PDF 내보내기는 웹 브라우저 환경에서 지원됩니다.'
       );
-      setTimeout(() => setExportToastMessage(null), skippedNonAsciiSpans > 0 ? 4800 : 3200);
+      setTimeout(() => setExportToastMessage(null), ocrSuffix ? 4800 : 3200);
     } catch (err) {
       console.warn('Real PDF export failed:', err);
       setExportToastMessage('⚠️ PDF 생성 중 오류가 발생했습니다.');

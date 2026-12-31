@@ -134,7 +134,11 @@ const {
   clearInMemoryPdfBinariesForReloadSimulation,
   sanitizeExportFileName,
   countNonWinAnsiOcrSpans,
+  buildExportedPdfBytes,
 } = require(path.join(projectRoot, 'src/utils/pdfEngine.ts'));
+const {
+  setKoreanPdfFontBytesLoader,
+} = require(path.join(projectRoot, 'src/utils/koreanPdfFont.ts'));
 const { splitHighlightSegments } = require(path.join(projectRoot, 'src/utils/unifiedSearch.ts'));
 const {
   formatNextReminderTrigger,
@@ -463,4 +467,79 @@ test('Round 4 #110 & #061: corrupt auto-backup JSON is quarantined and non-WinAn
     ]),
     2
   );
+});
+
+test('Round 4 #061 full: Korean OCR searchable PDF embeds NanumGothic subset, skips redacted text, filters emoji, and extracts cleanly', async () => {
+  const fontPath = path.join(projectRoot, 'assets/fonts/NanumGothic-Regular.ttf');
+  const fontBytes = new Uint8Array(fs.readFileSync(fontPath));
+  setKoreanPdfFontBytesLoader(async () => fontBytes);
+  try {
+    let reportedStatus = null;
+    const pdfBytes = await buildExportedPdfBytes({
+      title: '한영 OCR 테스트.pdf',
+      totalPages: 1,
+      pageWidth: 720,
+      pageHeight: 1018,
+      isPdfMode: true,
+      isNightMode: false,
+      defaultTemplate: 'blank',
+      pageTemplates: {},
+      pageRotations: {},
+      pdfPages: [
+        {
+          id: 'ocr_p1',
+          pageNumber: 1,
+          title: '1쪽',
+          content: '계약서 확정 2027 Mixed 한글 English 비밀번호 1234',
+          ocrApplied: true,
+          textItems: [
+            { text: '계약서 확정 2027 · Mixed 한글 English', nx: 0.08, ny: 0.1, nw: 0.6, nh: 0.03 },
+            { text: 'Contract ASCII Only', nx: 0.08, ny: 0.18, nw: 0.4, nh: 0.03 },
+            { text: '이모지 😀 필터 테스트', nx: 0.08, ny: 0.26, nw: 0.4, nh: 0.03 },
+            { text: '비밀번호 1234', nx: 0.08, ny: 0.5, nw: 0.3, nh: 0.04 },
+          ],
+        },
+      ],
+      strokes: [],
+      textBoxes: [],
+      stamps: [],
+      redactions: [
+        {
+          id: 'red_1',
+          pageIndex: 1,
+          x: 0.05 * 720,
+          y: 0.48 * 1018,
+          width: 0.4 * 720,
+          height: 0.08 * 1018,
+          color: '#000000',
+        },
+      ],
+      onOcrFontStatus: (s) => {
+        reportedStatus = s;
+      },
+    });
+
+    assert.ok(pdfBytes instanceof Uint8Array && pdfBytes.byteLength > 1000);
+    assert.ok(pdfBytes.byteLength < 250 * 1024, `Subset PDF must stay compact, got ${pdfBytes.byteLength} bytes`);
+    assert.ok(reportedStatus);
+    assert.equal(reportedStatus.usedKoreanFont, true);
+    assert.equal(reportedStatus.embeddedNonAsciiSpans, 2);
+    assert.equal(reportedStatus.skippedNonAsciiSpans, 0);
+    assert.ok(reportedStatus.droppedUnsupportedGlyphs >= 1, 'Emoji glyph must be counted as dropped');
+
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const loadingTask = pdfjs.getDocument({ data: pdfBytes, verbosity: 0 });
+    const parsed = await loadingTask.promise;
+    const page1 = await parsed.getPage(1);
+    const tc = await page1.getTextContent();
+    const extracted = tc.items.map((it) => it.str).join(' ');
+    await loadingTask.destroy();
+
+    assert.ok(extracted.includes('계약서 확정 2027 · Mixed 한글 English'), `Extracted: ${extracted}`);
+    assert.ok(extracted.includes('Contract ASCII Only'), `Extracted: ${extracted}`);
+    assert.ok(extracted.includes('이모지') && extracted.includes('필터 테스트'), `Extracted: ${extracted}`);
+    assert.equal(extracted.includes('비밀번호'), false, 'Redacted Korean text must NOT appear in exported PDF');
+  } finally {
+    setKoreanPdfFontBytesLoader(null);
+  }
 });
