@@ -8,7 +8,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test scripts/followup-flows-regression.test.cjs scripts/codex-fixes-regression.test.cjs scripts/store-regression.test.cjs scripts/pdfcraft-improvements.test.cjs scripts/ocr-korean-english.test.cjs scripts/knowledge-workflow.test.cjs scripts/qa-22-fixes.test.cjs scripts/review-p0-p1-fixes.test.cjs scripts/step1-4-verification.test.cjs scripts/verify_plan_improvements.cjs",
+    "test": "node --test scripts/chained-flows-verification.test.cjs scripts/followup-flows-regression.test.cjs scripts/codex-fixes-regression.test.cjs scripts/store-regression.test.cjs scripts/pdfcraft-improvements.test.cjs scripts/ocr-korean-english.test.cjs scripts/knowledge-workflow.test.cjs scripts/qa-22-fixes.test.cjs scripts/review-p0-p1-fixes.test.cjs scripts/step1-4-verification.test.cjs scripts/verify_plan_improvements.cjs",
     "test:v2": "node --test scripts/v2-phase1-4.test.cjs",
     "test:all": "npm run test && npm run test:v2",
     "build:web": "expo export --platform web",

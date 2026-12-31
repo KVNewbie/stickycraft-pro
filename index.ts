@@ -83,6 +83,10 @@ if (typeof TextDecoder !== 'undefined') {
   }
 }
 
+if (typeof document !== 'undefined' && document.documentElement) {
+  document.documentElement.lang = 'ko';
+}
+
 import { registerRootComponent } from 'expo';
 import App from './App';
 

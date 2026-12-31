@@ -1043,8 +1043,9 @@ async function runPhase5HardeningTests() {
       ],
     });
 
-    // Empty trash must prune doc_trash_only while preserving doc_keep_alive
+    // Empty trash must prune doc_trash_only ONLY after persistNotes succeeds, while preserving doc_keep_alive
     useNoteStore.getState().emptyTrash();
+    await new Promise((r) => setTimeout(r, 40));
     assert.strictEqual(getPdfBinary('doc_trash_only'), null);
     assert.ok(getPdfBinary('doc_keep_alive'));
 

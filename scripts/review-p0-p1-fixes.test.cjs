@@ -2360,8 +2360,9 @@ test('Web Verification Follow-up: Smart Board one-click reset with empty view co
   );
   const restoredGridText = collectText(gridMount.getTree(), gridMount.callChildComponent);
   assert.ok(
-    restoredGridText.includes(`메모 (${totalNoteCount})`),
-    `One click on 검색·필터 초기화 must restore all ${totalNoteCount} notes immediately`
+    restoredGridText.includes('내 메모 (0)') &&
+      restoredGridText.includes(`예시 ${totalNoteCount}`),
+    `One click on 검색·필터 초기화 must restore all ${totalNoteCount} sample notes distinctly from user notes`
   );
 
   // -------------------------------------------------------------------------
@@ -3973,6 +3974,15 @@ test('Issues #3/#4/#7: Selective backup export isolates board data, detects miss
     visible: true,
     onClose: () => {},
   }));
+  const advancedToggleBtn = findInTree(
+    modalMount.getTree(),
+    (n) => (n.props?.accessibilityLabel || n.props?.['aria-label']) === '고급 원본 JSON 섹션 토글',
+    modalMount.callChildComponent
+  );
+  if (advancedToggleBtn?.props?.onPress) {
+    advancedToggleBtn.props.onPress();
+    modalMount.render();
+  }
   const exportTextBtn = findInTree(
     modalMount.getTree(),
     (n) => textInTree(n, modalMount.callChildComponent).trim() === 'JSON 생성 / 복사',

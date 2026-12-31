@@ -42,6 +42,7 @@ import {
   MoreHorizontal,
 } from 'lucide-react-native';
 import { recognizeShape } from '../utils/shapeRecognizer';
+import { isOnboardingSampleNote } from '../utils/unifiedSearch';
 import { triggerWritingScratch, stopWritingScratch, playWritingSoundPreview } from '../utils/writingSound';
 import { triggerHaptic } from '../utils/haptics';
 import { noteMatchesSearchQuery } from '../utils/unifiedSearch';
@@ -817,9 +818,11 @@ export const CanvasView: React.FC = () => {
   }, []);
 
   const filteredNotes = useMemo(() => {
+    const hideSamples = Boolean(uiPrefs?.hideOnboardingSamples);
     return notes.filter((note) => {
       if (note.isDeleted) return false;
       if (note.isArchived && !filters.showArchived) return false;
+      if (hideSamples && isOnboardingSampleNote(note)) return false;
 
       if (activeBoardId !== 'all' && note.boardId !== activeBoardId) return false;
       if (filters.searchQuery.trim()) {
@@ -832,7 +835,7 @@ export const CanvasView: React.FC = () => {
       if (filters.onlyChecklist && (!note.checklist || note.checklist.length === 0)) return false;
       return true;
     });
-  }, [notes, activeBoardId, filters]);
+  }, [notes, activeBoardId, filters, uiPrefs?.hideOnboardingSamples]);
 
   const visibleNoteMap = useMemo(() => {
     const map = new Map<string, Note>();

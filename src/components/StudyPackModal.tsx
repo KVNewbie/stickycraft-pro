@@ -25,6 +25,7 @@ import {
   validateAndParsePdfPageRange,
 } from '../utils/studyPackEngine';
 import { useWebEscapeKey } from '../utils/useWebEscapeKey';
+import { getEffectiveLockState } from '../utils/pdfSourceLink';
 
 interface StudyPackModalProps {
   visible: boolean;
@@ -128,6 +129,12 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
       return next;
     });
     const { startPage, endPage } = validated;
+    const stablePageIds = Array.isArray(pdfNote.pdfPages)
+      ? pdfNote.pdfPages
+          .slice(startPage - 1, endPage)
+          .map((p) => p?.id)
+          .filter((pid): pid is string => typeof pid === 'string' && pid.length > 0)
+      : [];
     setDraftItems((prev) => [
       ...prev,
       {
@@ -136,6 +143,7 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
         title: `${(pdfNote.title || pdfNote.pdfName || 'PDF').trim()} (P.${startPage}~${endPage})`,
         startPage,
         endPage,
+        ...(stablePageIds.length === endPage - startPage + 1 ? { pageIds: stablePageIds } : {}),
       },
     ]);
   };
@@ -291,12 +299,17 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                     end: String(Math.min(maxP, 3)),
                   };
                   const rangeErr = rangeErrorMap[pn.id];
+                  const isPdfProtected = getEffectiveLockState(notes, pn).isProtected;
+                  const safePdfLabel = isPdfProtected
+                    ? '비밀번호로 보호된 PDF'
+                    : pn.title || pn.pdfName || 'PDF';
                   return (
                     <View key={pn.id} style={{ gap: 4 }}>
                       <View style={styles.pickerRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.pickerTitle} numberOfLines={1}>
-                            📕 {pn.title || pn.pdfName} ({maxP}쪽)
+                            {isPdfProtected ? '🔒 ' : '📕 '}
+                            {safePdfLabel} ({maxP}쪽)
                           </Text>
                         </View>
                         <TextInput
@@ -376,15 +389,17 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                             !Number.isNaN(eNum) &&
                             pNum >= Math.min(sNum, eNum) &&
                             pNum <= Math.max(sNum, eNum);
-                          const pageThumbUri = pn.pdfPageImages?.[pNum];
-                          const pageSnippet = resolveStudyPackPagePreviewText(pn, pNum);
+                          const pageThumbUri = isPdfProtected ? undefined : pn.pdfPageImages?.[pNum];
+                          const pageSnippet = isPdfProtected
+                            ? '🔒 보호된 페이지'
+                            : resolveStudyPackPagePreviewText(pn, pNum);
                           return (
                             <TouchableOpacity
                               key={`thumb_${pn.id}_${pNum}`}
                               testID={`studypack-page-thumb-${pn.id}-${pNum}`}
                               onPress={() => handleThumbSelectPage(pn, pNum, maxP)}
                               accessibilityRole="button"
-                              accessibilityLabel={`${pn.title || 'PDF'} ${pNum}쪽 범위 선택`}
+                              accessibilityLabel={`${safePdfLabel} ${pNum}쪽 범위 선택`}
                               style={[
                                 styles.pageThumbCard,
                                 inSelectedRange && styles.pageThumbCardSelected,
@@ -420,19 +435,25 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                 <Text style={styles.sectionHeading}>3. 오답/요약 노트 추가 ({memoNotes.length}개)</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 42 }}>
                   <View style={{ flexDirection: 'row', gap: 6 }}>
-                    {memoNotes.slice(0, 15).map((mn) => (
+                    {memoNotes.slice(0, 15).map((mn) => {
+                      const isMemoProtected = getEffectiveLockState(notes, mn).isProtected;
+                      const safeMemoTitle = isMemoProtected
+                        ? '비밀번호로 보호된 메모'
+                        : mn.title || '제목 없는 메모';
+                      return (
                       <TouchableOpacity
                         key={mn.id}
                         style={styles.noteChip}
                         onPress={() => handleAddNoteToDraft(mn)}
                         accessibilityRole="button"
-                        accessibilityLabel={`오답 노트 추가: ${mn.title || '메모'}`}
+                        accessibilityLabel={`오답 노트 추가: ${safeMemoTitle}`}
                       >
                         <Text style={styles.noteChipText}>
-                          + {mn.title || '제목 없는 메모'}
+                          + {isMemoProtected ? '🔒 ' : ''}{safeMemoTitle}
                         </Text>
                       </TouchableOpacity>
-                    ))}
+                      );
+                    })}
                   </View>
                 </ScrollView>
 
@@ -514,17 +535,31 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                           </TouchableOpacity>
                         </View>
 
-                        {packProgress.currentStep ? (
+                        {packProgress.currentStep ? (() => {
+                          const stepNote = packProgress.currentStep.note;
+                          const isStepProtected = stepNote
+                            ? getEffectiveLockState(notes, stepNote).isProtected
+                            : false;
+                          const isLastStep =
+                            packProgress.currentStepIndex >= Math.max(0, packProgress.totalSteps - 1);
+                          return (
                           <View style={styles.stepPreviewBox}>
                             <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#0F172A' }}>
-                              {packProgress.currentStep.label}
+                              {isStepProtected ? '🔒 비밀번호로 보호된 자료' : packProgress.currentStep.label}
                             </Text>
-                            {packProgress.currentStep.note ? (
+                            {stepNote && !packProgress.currentStep.isDeletedOrMissing ? (
+                              isStepProtected ? (
+                                <View style={{ backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FECACA', padding: 12, borderRadius: 8 }}>
+                                  <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#B91C1C' }}>
+                                    🔒 잠긴 메모(또는 잠긴 PDF에서 파생된 자료)입니다. 원문 열기 후 PIN 확인이 필요합니다.
+                                  </Text>
+                                </View>
+                              ) : (
                               <>
                                 {packProgress.currentStep.packItem.kind === 'pdf_range' ? (
                                   <Text style={{ fontSize: 12, color: '#334155', lineHeight: 18 }}>
                                     {resolveStudyPackPagePreviewText(
-                                      packProgress.currentStep.note,
+                                      stepNote,
                                       packProgress.currentStep.pageNumber || 1
                                     )}
                                   </Text>
@@ -543,7 +578,7 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                                     </TouchableOpacity>
                                     {revealAnswerMask ? (
                                       <Text style={{ fontSize: 12, color: '#334155', lineHeight: 18 }}>
-                                        {packProgress.currentStep.note.content || '(메모 본문 없음)'}
+                                        {stepNote.content || '(메모 본문 없음)'}
                                       </Text>
                                     ) : (
                                       <View style={{ backgroundColor: '#E2E8F0', padding: 12, borderRadius: 8 }}>
@@ -555,9 +590,9 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                                   </View>
                                 )}
 
-                                {packProgress.currentStep.note.pdfOutline &&
-                                  packProgress.currentStep.note.pdfOutline.length > 0 && (() => {
-                                    const chStats = computeChapterProgressStats(packProgress.currentStep!.note);
+                                {stepNote.pdfOutline &&
+                                  stepNote.pdfOutline.length > 0 && (() => {
+                                    const chStats = computeChapterProgressStats(stepNote);
                                     return (
                                       <Text style={{ fontSize: 10.5, fontWeight: '600', color: '#0F766E' }}>
                                         목차 진도: {chStats.done}/{chStats.total} 완료 ({chStats.percent}%)
@@ -565,9 +600,10 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                                     );
                                   })()}
                               </>
+                              )
                             ) : (
                               <Text style={{ fontSize: 11.5, color: '#DC2626' }}>
-                                원본 문서가 삭제되었거나 휴지통에 있습니다.
+                                원본 문서 또는 해당 쪽이 삭제되었거나 휴지통에 있습니다.
                               </Text>
                             )}
 
@@ -594,16 +630,80 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                                 </Text>
                               </TouchableOpacity>
 
-                              <TouchableOpacity
-                                style={styles.stepNavBtn}
-                                onPress={() => handleStep('next')}
-                                accessibilityRole="button"
-                                accessibilityLabel="다음 학습 자료로 이동"
-                              >
-                                <Text style={styles.stepNavText}>다음 자료</Text>
-                                <ChevronRight size={14} color="#334155" />
-                              </TouchableOpacity>
+                              {packProgress.completedItems >= packProgress.totalItems &&
+                              packProgress.totalItems > 0 &&
+                              isLastStep ? (
+                                <TouchableOpacity
+                                  style={[styles.stepNavBtn, { backgroundColor: '#1D4ED8', borderColor: '#1D4ED8' }]}
+                                  onPress={() => {
+                                    updateStudyPack(activePack.id, {
+                                      currentIndex: 0,
+                                      items: activePack.items.map((it) => ({ ...it, completed: false })),
+                                    });
+                                    setRevealAnswerMask(false);
+                                  }}
+                                  accessibilityRole="button"
+                                  accessibilityLabel="시험 묶음 처음부터 다시 학습"
+                                >
+                                  <Text style={[styles.stepNavText, { color: '#FFFFFF' }]}>다시 학습</Text>
+                                </TouchableOpacity>
+                              ) : (
+                                <TouchableOpacity
+                                  style={[
+                                    styles.stepNavBtn,
+                                    isLastStep && { backgroundColor: '#DCFCE7', borderColor: '#86EFAC' },
+                                  ]}
+                                  onPress={() => handleStep('next')}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={isLastStep ? '시험 묶음 완료 처리' : '다음 학습 자료로 이동'}
+                                >
+                                  <Text style={[styles.stepNavText, isLastStep && { color: '#166534' }]}>
+                                    {isLastStep ? '묶음 완료' : '다음 자료'}
+                                  </Text>
+                                  <ChevronRight size={14} color={isLastStep ? '#166534' : '#334155'} />
+                                </TouchableOpacity>
+                              )}
                             </View>
+                            {packProgress.completedItems >= packProgress.totalItems &&
+                              packProgress.totalItems > 0 && (
+                                <View
+                                  style={{
+                                    backgroundColor: '#ECFDF5',
+                                    borderWidth: 1,
+                                    borderColor: '#86EFAC',
+                                    borderRadius: 8,
+                                    padding: 8,
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#166534', flex: 1 }}>
+                                    ✓ 모든 항목({packProgress.completedItems}/{packProgress.totalItems}) 학습 완료!
+                                  </Text>
+                                  <TouchableOpacity
+                                    onPress={() => {
+                                      setSelectedPackId(null);
+                                      setRevealAnswerMask(false);
+                                    }}
+                                    accessibilityRole="button"
+                                    accessibilityLabel="묶음 목록으로 돌아가기"
+                                    style={{
+                                      backgroundColor: '#FFFFFF',
+                                      borderWidth: 1,
+                                      borderColor: '#86EFAC',
+                                      borderRadius: 6,
+                                      paddingHorizontal: 8,
+                                      paddingVertical: 4,
+                                    }}
+                                  >
+                                    <Text style={{ fontSize: 11, fontWeight: '700', color: '#166534' }}>
+                                      묶음 목록
+                                    </Text>
+                                  </TouchableOpacity>
+                                </View>
+                              )}
                             <TouchableOpacity
                               testID="studypack-toggle-step-done-btn"
                               style={{
@@ -653,29 +753,37 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({ visible, onClose
                               </Text>
                             </TouchableOpacity>
                           </View>
-                        ) : null}
+                          );
+                        })() : null}
 
                         <View style={{ gap: 4, marginTop: 4 }}>
                           <Text style={{ fontSize: 11, fontWeight: '800', color: '#475569' }}>
                             포함된 전체 학습 항목 ({packSteps.length}단계)
                           </Text>
-                          {packSteps.slice(0, 12).map((st) => (
-                            <TouchableOpacity
-                              key={`stp_${st.stepIndex}`}
-                              onPress={() => {
-                                updateStudyPack(activePack.id, { currentIndex: st.stepIndex });
-                                setRevealAnswerMask(false);
-                              }}
-                              style={[
-                                styles.stepListItem,
-                                st.stepIndex === packProgress.currentStepIndex && styles.stepListItemActive,
-                              ]}
-                            >
-                              <Text style={{ fontSize: 11, fontWeight: '700', color: st.stepIndex === packProgress.currentStepIndex ? '#1D4ED8' : '#334155' }}>
-                                {st.stepIndex + 1}. {st.label}
-                              </Text>
-                            </TouchableOpacity>
-                          ))}
+                          <ScrollView nestedScrollEnabled style={{ maxHeight: 220 }} contentContainerStyle={{ gap: 4 }}>
+                            {packSteps.map((st) => {
+                              const stProtected = st.note
+                                ? getEffectiveLockState(notes, st.note).isProtected
+                                : false;
+                              return (
+                                <TouchableOpacity
+                                  key={`stp_${st.stepIndex}`}
+                                  onPress={() => {
+                                    updateStudyPack(activePack.id, { currentIndex: st.stepIndex });
+                                    setRevealAnswerMask(false);
+                                  }}
+                                  style={[
+                                    styles.stepListItem,
+                                    st.stepIndex === packProgress.currentStepIndex && styles.stepListItemActive,
+                                  ]}
+                                >
+                                  <Text style={{ fontSize: 11, fontWeight: '700', color: st.stepIndex === packProgress.currentStepIndex ? '#1D4ED8' : '#334155' }}>
+                                    {st.stepIndex + 1}. {stProtected ? '🔒 보호된 자료' : st.label}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </ScrollView>
                         </View>
                       </View>
                     )}

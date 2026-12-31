@@ -128,9 +128,24 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
   const [tagInput, setTagInput] = useState('');
   const [isMetaOpen, setIsMetaOpen] = useState(false);
 
+  const ensureUniqueChecklistIds = (rawItems: ChecklistItem[]): ChecklistItem[] => {
+    const seen = new Set<string>();
+    const baseTs = Date.now();
+    return rawItems.map((item, idx) => {
+      if (item.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        return item;
+      }
+      const nextId = `chk_dedup_${baseTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      seen.add(nextId);
+      return { ...item, id: nextId };
+    });
+  };
+
   const [items, setItems] = useState<ChecklistItem[]>(
-    initialNote?.checklist ? initialNote.checklist : []
+    initialNote?.checklist ? ensureUniqueChecklistIds(initialNote.checklist) : []
   );
+  const draftItemIdRef = useRef<string | null>(null);
   const [audioNotes, setAudioNotes] = useState<AudioNote[]>(initialNote?.audioNotes || []);
 
   const [newItemText, setNewItemText] = useState('');
@@ -140,6 +155,7 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
   const [editingMetaItemId, setEditingMetaItemId] = useState<string | null>(null);
   const [isColorPickerOpen, setIsColorPickerOpen] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [recordStopRequestCount, setRecordStopRequestCount] = useState(0);
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
 
   // 완료 항목 접기/숨기기, 다중 선택 및 1단계 실행 취소 상태
@@ -147,10 +163,32 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
   const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
   const [undoItemsSnapshot, setUndoItemsSnapshot] = useState<{
-    items: ChecklistItem[];
     label: string;
+    kind: 'patch' | 'restore' | 'order';
+    patches?: Array<{ id: string; completed: boolean; completedAt?: number }>;
+    removed?: Array<{ item: ChecklistItem; index: number }>;
+    orderIds?: string[];
   } | null>(null);
+  const [dateDrafts, setDateDrafts] = useState<
+    Record<
+      string,
+      {
+        scheduledDate?: string;
+        dueDate?: string;
+        scheduledError?: string;
+        dueError?: string;
+      }
+    >
+  >({});
   const itemInputRefs = useRef<Record<string, TextInput | null>>({});
+
+  const isValidIsoDate = (raw: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+    const [y, m, d] = raw.split('-').map(Number);
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(y, m - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+  };
 
   // ColorNote 벤치마크: 목록 내 실시간 검색 상태
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -220,8 +258,23 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
 
   // 실시간 자동 저장 스냅샷 (400ms 디바운스 + 백그라운드/언마운트/뒤로 가기 즉시 flush)
   const autosaveSnapshot = useMemo(() => {
-    const effectiveItems = newItemText.trim()
-      ? [...items, { id: 'chk_draft_inline', text: newItemText.trim(), completed: false }]
+    const trimmedDraftText = newItemText.trim();
+    const trimmedDraftAssignee = newItemAssignee.trim();
+    if (trimmedDraftText && !draftItemIdRef.current) {
+      draftItemIdRef.current = `chk_draft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    } else if (!trimmedDraftText) {
+      draftItemIdRef.current = null;
+    }
+    const effectiveItems = trimmedDraftText
+      ? [
+          ...items,
+          {
+            id: draftItemIdRef.current!,
+            text: trimmedDraftText,
+            completed: false,
+            ...(trimmedDraftAssignee ? { assignee: trimmedDraftAssignee } : {}),
+          },
+        ]
       : items;
     if (!noteIdRef.current && !title.trim() && effectiveItems.length === 0 && audioNotes.length === 0) {
       return null;
@@ -238,7 +291,7 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
       tags,
       audioNotes,
     };
-  }, [title, items, newItemText, color, isPinned, isLocked, reminderDraft, fontSize, boardId, tags, audioNotes]);
+  }, [title, items, newItemText, newItemAssignee, color, isPinned, isLocked, reminderDraft, fontSize, boardId, tags, audioNotes]);
 
   const writeAutosave = useCallback(
     async (snap: NonNullable<typeof autosaveSnapshot>) => {
@@ -272,14 +325,25 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
   } = useEditorAutosave(autosaveSnapshot, writeAutosave, onClose, exitRef);
 
   const handleRequestCloseWithAutosave = useCallback(async () => {
+    if (isRecording) {
+      setRecordStopRequestCount((c) => c + 1);
+      showToast('🎙️ 녹음을 안전하게 중지하고 있습니다. 저장 확인 후 닫아 주세요.');
+      return false;
+    }
     const ok = await flushAutosave();
     if (!ok) {
       showToast('⚠️ 저장 실패 · 다시 시도 (입력 중인 목록이 유지됩니다)');
       return false;
     }
+    const hasInvalidDateDraft = Object.values(dateDrafts).some(
+      (d) => Boolean(d?.scheduledError || d?.dueError)
+    );
+    if (hasInvalidDateDraft) {
+      showToast('ℹ️ 형식이 올바르지 않은 날짜는 이전 저장값으로 유지했습니다.');
+    }
     onClose();
     return true;
-  }, [flushAutosave, onClose]);
+  }, [flushAutosave, onClose, isRecording, dateDrafts]);
 
   const handleSaveAndExitRef = useRef(handleRequestCloseWithAutosave);
   handleSaveAndExitRef.current = handleRequestCloseWithAutosave;
@@ -324,28 +388,46 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     return () => sub.remove();
   }, [isColorPickerOpen, isMoreMenuOpen, isSearchOpen]);
 
-  const parseMultiLineChecklistText = (raw: string): string[] =>
+  const parseMultiLineChecklistText = (
+    raw: string
+  ): Array<{ text: string; completed: boolean }> =>
     (raw || '')
       .split(/\r?\n/)
-      .map((line) => line.replace(/^\s*(?:[-*•]|\[\s?[xX]?\s?\])\s+/, '').trim())
-      .filter(Boolean);
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return null;
+        const checkedMatch = trimmed.match(/^(?:[-*•]\s+)?\[\s?[xX]\s?\]\s+(.+)$/);
+        if (checkedMatch) return { text: checkedMatch[1].trim(), completed: true };
+        const uncheckedMatch = trimmed.match(/^(?:[-*•]\s+)?\[\s?\]\s+(.+)$/);
+        if (uncheckedMatch) return { text: uncheckedMatch[1].trim(), completed: false };
+        const bulletOrNumbered = trimmed.replace(/^(?:[-*•]|\d+[.)])\s+/, '').trim();
+        return bulletOrNumbered ? { text: bulletOrNumbered, completed: false } : null;
+      })
+      .filter((entry): entry is { text: string; completed: boolean } => Boolean(entry && entry.text));
 
-  // 새 항목 추가 (단일 Enter 및 여러 줄 붙여넣기 분할 지원)
+  // 새 항목 추가 (단일 Enter 및 여러 줄 붙여넣기 분할 · - [x] 완료 상태 보존 지원)
   const handleAddItem = () => {
-    const lines = parseMultiLineChecklistText(newItemText);
-    if (lines.length === 0) return;
+    const entries = parseMultiLineChecklistText(newItemText);
+    if (entries.length === 0) return;
     const baseTs = Date.now();
-    const createdItems: ChecklistItem[] = lines.map((line, idx) => ({
+    const createdItems: ChecklistItem[] = entries.map((entry, idx) => ({
       id: `chk_${baseTs}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
-      text: line,
-      completed: false,
+      text: entry.text,
+      completed: entry.completed,
+      ...(entry.completed ? { completedAt: baseTs } : {}),
       ...(newItemAssignee.trim() ? { assignee: newItemAssignee.trim() } : {}),
     }));
     setItems((prev) => [...prev, ...createdItems]);
+    draftItemIdRef.current = null;
     setNewItemText('');
     setNewItemAssignee('');
-    if (lines.length > 1) {
-      showToast(`📋 ${lines.length}개 할 일 항목으로 나누어 추가했습니다`);
+    if (entries.length > 1) {
+      const doneCount = entries.filter((e) => e.completed).length;
+      showToast(
+        doneCount > 0
+          ? `📋 ${entries.length}개 항목(완료 ${doneCount}개)으로 나누어 추가했습니다`
+          : `📋 ${entries.length}개 할 일 항목으로 나누어 추가했습니다`
+      );
     }
     // 키보드 포커스 유지
     addItemInputRef.current?.focus();
@@ -353,22 +435,29 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
 
   const handleNewItemTextChange = (raw: string) => {
     if (/\r?\n/.test(raw)) {
-      const lines = parseMultiLineChecklistText(raw);
-      if (lines.length > 1) {
+      const entries = parseMultiLineChecklistText(raw);
+      if (entries.length > 1) {
         const baseTs = Date.now();
-        const createdItems: ChecklistItem[] = lines.map((line, idx) => ({
+        const createdItems: ChecklistItem[] = entries.map((entry, idx) => ({
           id: `chk_${baseTs}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
-          text: line,
-          completed: false,
+          text: entry.text,
+          completed: entry.completed,
+          ...(entry.completed ? { completedAt: baseTs } : {}),
           ...(newItemAssignee.trim() ? { assignee: newItemAssignee.trim() } : {}),
         }));
         setItems((prev) => [...prev, ...createdItems]);
+        draftItemIdRef.current = null;
         setNewItemText('');
         setNewItemAssignee('');
-        showToast(`📋 여러 줄(${lines.length}건)을 할 일 목록으로 분할 추가했습니다`);
+        const doneCount = entries.filter((e) => e.completed).length;
+        showToast(
+          doneCount > 0
+            ? `📋 여러 줄(${entries.length}건 · 완료 ${doneCount}건)을 할 일 목록으로 추가했습니다`
+            : `📋 여러 줄(${entries.length}건)을 할 일 목록으로 분할 추가했습니다`
+        );
         return;
       }
-      const single = lines[0] || '';
+      const single = entries[0]?.text || '';
       if (single) {
         setNewItemText(single);
         return;
@@ -431,7 +520,14 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     if (selectedItemIds.length === 0) return;
     const selectedSet = new Set(selectedItemIds);
     const now = Date.now();
-    setUndoItemsSnapshot({ items: items.map((i) => ({ ...i })), label: `${selectedItemIds.length}개 선택 완료` });
+    const patches = items
+      .filter((i) => selectedSet.has(i.id))
+      .map((i) => ({ id: i.id, completed: i.completed, completedAt: i.completedAt }));
+    setUndoItemsSnapshot({
+      kind: 'patch',
+      patches,
+      label: `${selectedItemIds.length}개 선택 완료`,
+    });
     const nextItems = items.map((i) =>
       selectedSet.has(i.id)
         ? { ...i, completed: true, completedAt: i.completedAt || now }
@@ -446,12 +542,41 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     showToast(`✓ ${selectedSet.size}개 항목을 완료 처리했습니다`);
   };
 
+  // 항목 ID 단위로 변경분만 되돌려 이후에 추가/수정한 다른 항목을 보존
   const handleUndoItemsAction = () => {
     if (!undoItemsSnapshot) return;
-    setItems(undoItemsSnapshot.items);
-    if (noteIdRef.current) {
-      updateNote(noteIdRef.current, { checklist: undoItemsSnapshot.items });
-    }
+    setItems((prev) => {
+      let next = prev;
+      if (undoItemsSnapshot.kind === 'patch' && undoItemsSnapshot.patches) {
+        const patchMap = new Map(undoItemsSnapshot.patches.map((p) => [p.id, p]));
+        next = prev.map((item) => {
+          const p = patchMap.get(item.id);
+          if (!p) return item;
+          return { ...item, completed: p.completed, completedAt: p.completedAt };
+        });
+      } else if (undoItemsSnapshot.kind === 'restore' && undoItemsSnapshot.removed) {
+        const existingIds = new Set(prev.map((i) => i.id));
+        const copy = [...prev];
+        const sortedRemoved = [...undoItemsSnapshot.removed].sort((a, b) => a.index - b.index);
+        for (const entry of sortedRemoved) {
+          if (existingIds.has(entry.item.id)) continue;
+          const insertIdx = Math.max(0, Math.min(copy.length, entry.index));
+          copy.splice(insertIdx, 0, entry.item);
+        }
+        next = copy;
+      } else if (undoItemsSnapshot.kind === 'order' && undoItemsSnapshot.orderIds) {
+        const orderRank = new Map(undoItemsSnapshot.orderIds.map((oid, idx) => [oid, idx]));
+        next = [...prev].sort((a, b) => {
+          const ra = orderRank.has(a.id) ? orderRank.get(a.id)! : Number.MAX_SAFE_INTEGER;
+          const rb = orderRank.has(b.id) ? orderRank.get(b.id)! : Number.MAX_SAFE_INTEGER;
+          return ra - rb;
+        });
+      }
+      if (noteIdRef.current) {
+        updateNote(noteIdRef.current, { checklist: next });
+      }
+      return next;
+    });
     showToast(`↩ '${undoItemsSnapshot.label}'을(를) 되돌렸습니다`);
     setUndoItemsSnapshot(null);
   };
@@ -536,30 +661,41 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     }
   };
 
-  // 항목 텍스트 수정 (여러 줄 붙여넣기 시 자동 분할)
+  // 항목 텍스트 수정 (여러 줄 붙여넣기 시 자동 분할 · - [x] 완료 상태 보존)
   const updateItemText = (id: string, text: string) => {
     if (/\r?\n/.test(text)) {
-      const lines = parseMultiLineChecklistText(text);
-      if (lines.length > 1) {
+      const entries = parseMultiLineChecklistText(text);
+      if (entries.length > 1) {
         const baseTs = Date.now();
         setItems((prev) => {
           const idx = prev.findIndex((i) => i.id === id);
           if (idx === -1) return prev;
           const baseItem = prev[idx];
-          const replacement: ChecklistItem[] = lines.map((line, lIdx) =>
+          const replacement: ChecklistItem[] = entries.map((entry, lIdx) =>
             lIdx === 0
-              ? { ...baseItem, text: line }
+              ? {
+                  ...baseItem,
+                  text: entry.text,
+                  completed: entry.completed || baseItem.completed,
+                  ...(entry.completed && !baseItem.completedAt ? { completedAt: baseTs } : {}),
+                }
               : {
                   id: `chk_${baseTs}_${lIdx}_${Math.random().toString(36).substring(2, 6)}`,
-                  text: line,
-                  completed: false,
+                  text: entry.text,
+                  completed: entry.completed,
+                  ...(entry.completed ? { completedAt: baseTs } : {}),
                 }
           );
           const next = [...prev];
           next.splice(idx, 1, ...replacement);
           return next;
         });
-        showToast(`📋 ${lines.length}개 항목으로 나누어 입력했습니다`);
+        const doneCount = entries.filter((e) => e.completed).length;
+        showToast(
+          doneCount > 0
+            ? `📋 ${entries.length}개 항목(완료 ${doneCount}개)으로 나누어 입력했습니다`
+            : `📋 ${entries.length}개 항목으로 나누어 입력했습니다`
+        );
         return;
       }
     }
@@ -576,13 +712,42 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     setItems((prev) =>
       prev.map((item) => (item.id === id ? { ...item, ...partial } : item))
     );
+    if ('scheduledDate' in partial || 'dueDate' in partial) {
+      setDateDrafts((prev) => {
+        const cur = prev[id];
+        if (!cur) return prev;
+        const next = { ...cur };
+        if ('scheduledDate' in partial) {
+          next.scheduledDate = partial.scheduledDate;
+          next.scheduledError = undefined;
+        }
+        if ('dueDate' in partial) {
+          next.dueDate = partial.dueDate;
+          next.dueError = undefined;
+        }
+        return { ...prev, [id]: next };
+      });
+    }
   };
 
-  // 항목 삭제 (1단계 되돌리기 지원)
+  // 항목 삭제 (ID 단위 1단계 되돌리기 지원 - 이후 추가된 항목 보존)
   const deleteItem = (id: string) => {
-    setUndoItemsSnapshot({ items: items.map((i) => ({ ...i })), label: '항목 삭제' });
+    const idx = items.findIndex((item) => item.id === id);
+    if (idx !== -1) {
+      setUndoItemsSnapshot({
+        kind: 'restore',
+        removed: [{ item: { ...items[idx] }, index: idx }],
+        label: '항목 삭제',
+      });
+    }
     setItems((prev) => prev.filter((item) => item.id !== id));
     setSelectedItemIds((prev) => prev.filter((sid) => sid !== id));
+    setDateDrafts((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   };
 
   // 미완료 그룹 내 순서 이동 (완료 그룹과 섞이지 않고 미완료 순서 보존)
@@ -603,8 +768,13 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     setItems(next);
   };
 
-  // ColorNote 고급 액션: 완료 항목 하단 자동 정렬
+  // ColorNote 고급 액션: 완료 항목 하단 자동 정렬 (되돌리기 지원)
   const sortCheckedToBottom = () => {
+    setUndoItemsSnapshot({
+      kind: 'order',
+      orderIds: items.map((i) => i.id),
+      label: '완료 항목 하단 정렬',
+    });
     setItems((prev) => {
       const unchecked = prev.filter((i) => !i.completed);
       const checked = prev.filter((i) => i.completed);
@@ -614,8 +784,13 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     setIsMoreMenuOpen(false);
   };
 
-  // ColorNote & Keep 벤치마크 편의성: 가나다 / 알파벳 순 정렬
+  // ColorNote & Keep 벤치마크 편의성: 가나다 / 알파벳 순 정렬 (되돌리기 지원)
   const sortAlphabetically = () => {
+    setUndoItemsSnapshot({
+      kind: 'order',
+      orderIds: items.map((i) => i.id),
+      label: '가나다순 정렬',
+    });
     setItems((prev) => {
       return [...prev].sort((a, b) =>
         a.text.localeCompare(b.text, 'ko-KR', { sensitivity: 'base' })
@@ -641,23 +816,35 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
     showToast('📋 항목이 복제되었습니다.');
   };
 
-  // 모두 완료
+  // 모두 완료 (completedAt 기록 및 되돌리기 지원)
   const checkAll = () => {
-    setItems((prev) => prev.map((i) => ({ ...i, completed: true })));
+    const now = Date.now();
+    const patches = items.map((i) => ({ id: i.id, completed: i.completed, completedAt: i.completedAt }));
+    setUndoItemsSnapshot({ kind: 'patch', patches, label: '모두 완료' });
+    setItems((prev) => prev.map((i) => ({ ...i, completed: true, completedAt: i.completedAt || now })));
     setIsMoreMenuOpen(false);
   };
 
-  // 모두 미완료
+  // 모두 미완료 (completedAt 해제 및 되돌리기 지원)
   const uncheckAll = () => {
-    setItems((prev) => prev.map((i) => ({ ...i, completed: false })));
+    const patches = items.map((i) => ({ id: i.id, completed: i.completed, completedAt: i.completedAt }));
+    setUndoItemsSnapshot({ kind: 'patch', patches, label: '모두 미완료' });
+    setItems((prev) => prev.map((i) => ({ ...i, completed: false, completedAt: undefined })));
     setIsMoreMenuOpen(false);
   };
 
-  // 완료된 항목 일괄 삭제 (되돌리기 지원)
+  // 완료된 항목 일괄 삭제 (ID 단위 되돌리기 지원 - 이후 추가된 항목 보존)
   const removeCompleted = () => {
-    const doneCnt = items.filter((i) => i.completed).length;
+    const removed = items
+      .map((item, index) => ({ item: { ...item }, index }))
+      .filter((entry) => entry.item.completed);
+    const doneCnt = removed.length;
     if (doneCnt === 0) return;
-    setUndoItemsSnapshot({ items: items.map((i) => ({ ...i })), label: `완료 항목 ${doneCnt}개 삭제` });
+    setUndoItemsSnapshot({
+      kind: 'restore',
+      removed,
+      label: `완료 항목 ${doneCnt}개 삭제`,
+    });
     const remaining = items.filter((i) => !i.completed);
     setItems(remaining);
     if (noteIdRef.current) {
@@ -780,7 +967,15 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
             {/* 음성 녹음 */}
             <TouchableOpacity
               style={[styles.headerIconButton, isRecording && styles.activeIcon]}
-              onPress={() => setIsRecording((prev) => !prev)}
+              onPress={() => {
+                if (isRecording) {
+                  setRecordStopRequestCount((c) => c + 1);
+                } else {
+                  setIsRecording(true);
+                }
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={isRecording ? '음성 녹음 중지 및 저장' : '음성 녹음 시작'}
             >
               <Mic size={20} color={isRecording ? '#DC2626' : '#475569'} />
             </TouchableOpacity>
@@ -1098,6 +1293,7 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
         {(isRecording || audioNotes.length > 0) && (
           <AudioRecordingStudio
             isRecording={isRecording}
+            stopRequestCount={recordStopRequestCount}
             audioNotes={audioNotes}
             onStopRecording={(newAudio) => {
               setAudioNotes((prev) => [...prev, newAudio]);
@@ -1851,10 +2047,34 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
                           placeholder="YYYY-MM-DD"
                           placeholderTextColor="#94A3B8"
                           accessibilityLabel="항목 실행 예정일 입력"
-                          value={item.scheduledDate || ''}
-                          onChangeText={(txt) =>
-                            updateItemMeta(item.id, { scheduledDate: txt.trim() ? txt.trim() : undefined })
-                          }
+                          value={dateDrafts[item.id]?.scheduledDate ?? item.scheduledDate ?? ''}
+                          onChangeText={(txt) => {
+                            const trimmed = txt.trim();
+                            if (!trimmed) {
+                              setDateDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: {
+                                  ...prev[item.id],
+                                  scheduledDate: '',
+                                  scheduledError: item.scheduledDate
+                                    ? '기존 예정일이 유지됩니다. 지우려면 해제 버튼을 누르세요.'
+                                    : undefined,
+                                },
+                              }));
+                            } else if (isValidIsoDate(trimmed)) {
+                              setDateDrafts((prev) => ({ ...prev, [item.id]: { ...prev[item.id], scheduledDate: trimmed, scheduledError: undefined } }));
+                              updateItemMeta(item.id, { scheduledDate: trimmed });
+                            } else {
+                              setDateDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: {
+                                  ...prev[item.id],
+                                  scheduledDate: txt,
+                                  scheduledError: '날짜 형식은 YYYY-MM-DD(실제 날짜)로 입력하세요.',
+                                },
+                              }));
+                            }
+                          }}
                         />
                         <TouchableOpacity
                           onPress={() => updateItemMeta(item.id, { scheduledDate: todayStr })}
@@ -1909,10 +2129,34 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
                           placeholder="YYYY-MM-DD"
                           placeholderTextColor="#94A3B8"
                           accessibilityLabel="항목 마감일 입력"
-                          value={item.dueDate || ''}
-                          onChangeText={(txt) =>
-                            updateItemMeta(item.id, { dueDate: txt.trim() ? txt.trim() : undefined })
-                          }
+                          value={dateDrafts[item.id]?.dueDate ?? item.dueDate ?? ''}
+                          onChangeText={(txt) => {
+                            const trimmed = txt.trim();
+                            if (!trimmed) {
+                              setDateDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: {
+                                  ...prev[item.id],
+                                  dueDate: '',
+                                  dueError: item.dueDate
+                                    ? '기존 마감일이 유지됩니다. 지우려면 해제 버튼을 누르세요.'
+                                    : undefined,
+                                },
+                              }));
+                            } else if (isValidIsoDate(trimmed)) {
+                              setDateDrafts((prev) => ({ ...prev, [item.id]: { ...prev[item.id], dueDate: trimmed, dueError: undefined } }));
+                              updateItemMeta(item.id, { dueDate: trimmed });
+                            } else {
+                              setDateDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: {
+                                  ...prev[item.id],
+                                  dueDate: txt,
+                                  dueError: '날짜 형식은 YYYY-MM-DD(실제 날짜)로 입력하세요.',
+                                },
+                              }));
+                            }
+                          }}
                         />
                         <TouchableOpacity
                           onPress={() => updateItemMeta(item.id, { dueDate: todayStr })}
@@ -1949,7 +2193,19 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
                           </TouchableOpacity>
                         )}
                         <TouchableOpacity
-                          onPress={() => setEditingMetaItemId(null)}
+                          onPress={() => {
+                            if (dateDrafts[item.id]?.scheduledError || dateDrafts[item.id]?.dueError) {
+                              showToast('날짜 형식을 수정하거나 해제 버튼으로 지워 주세요.');
+                              return;
+                            }
+                            setDateDrafts((prev) => {
+                              if (!prev[item.id]) return prev;
+                              const next = { ...prev };
+                              delete next[item.id];
+                              return next;
+                            });
+                            setEditingMetaItemId(null);
+                          }}
                           accessibilityRole="button"
                           accessibilityLabel="항목 편집 닫기"
                           style={{ marginLeft: 'auto', backgroundColor: '#2563EB', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 }}
@@ -1957,6 +2213,22 @@ export const ColorNoteChecklistEditor: React.FC<ColorNoteChecklistEditorProps> =
                           <Text style={{ fontSize: 11, fontWeight: '700', color: '#FFFFFF' }}>완료</Text>
                         </TouchableOpacity>
                       </View>
+                      {Boolean(dateDrafts[item.id]?.scheduledError) && (
+                        <Text
+                          accessibilityRole="alert"
+                          style={{ fontSize: 11, fontWeight: '700', color: '#DC2626', marginLeft: 60 }}
+                        >
+                          실행 예정: {dateDrafts[item.id]?.scheduledError}
+                        </Text>
+                      )}
+                      {Boolean(dateDrafts[item.id]?.dueError) && (
+                        <Text
+                          accessibilityRole="alert"
+                          style={{ fontSize: 11, fontWeight: '700', color: '#DC2626', marginLeft: 60 }}
+                        >
+                          마감: {dateDrafts[item.id]?.dueError}
+                        </Text>
+                      )}
                     </View>
                   )}
                 </View>

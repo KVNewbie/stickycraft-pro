@@ -257,6 +257,8 @@ export interface ReminderInfo {
   pinToStatusBar?: boolean; // ColorNote 스타일 상단바 고정 알림
   repeat?: 'none' | 'daily' | 'weekly' | 'monthly';
   repeatDay?: number;
+  baseDate?: string; // 반복 알림을 일시 미루기(snooze)했을 때 원래 기준 날짜 보존
+  baseTime?: string; // 반복 알림을 일시 미루기(snooze)했을 때 원래 기준 시각 보존
 }
 
 export type SortOption = 'updated' | 'created' | 'title' | 'color' | 'reminder';
@@ -445,6 +447,10 @@ export interface SmartBoardQuery {
   searchQuery?: string;
   boardId?: string;
   tags?: string[];
+  color?: NoteColorId;
+  onlyPinned?: boolean;
+  onlyHasImages?: boolean;
+  onlyChecklist?: boolean;
   untaggedOnly?: boolean;
   inboxOnly?: boolean;
   hasUncompletedChecklist?: boolean;
@@ -770,6 +776,7 @@ export interface StudyPackItem {
   title: string;
   startPage?: number;
   endPage?: number;
+  pageIds?: string[];
   excerptBlockId?: string;
   order: number;
   completed?: boolean;

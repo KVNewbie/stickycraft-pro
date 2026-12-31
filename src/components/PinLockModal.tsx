@@ -286,7 +286,13 @@ export const PinLockModal: React.FC = () => {
       onRequestClose={handleCloseModal}
     >
       <View style={styles.overlay}>
-        <View style={styles.card} accessibilityViewIsModal role="dialog" aria-modal={true}>
+        <View
+          style={styles.card}
+          accessibilityViewIsModal
+          accessibilityLabel={getTitle()}
+          role="dialog"
+          aria-modal={true}
+        >
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.lockIconWrap}>
@@ -306,7 +312,13 @@ export const PinLockModal: React.FC = () => {
           <Text style={styles.subtitle}>{getSubDesc()}</Text>
 
           {/* Dots Display */}
-          <View style={styles.dotsRow}>
+          <View
+            style={styles.dotsRow}
+            accessible
+            accessibilityRole="text"
+            accessibilityLiveRegion="polite"
+            accessibilityLabel={`PIN 4자리 중 ${inputPin.length}자리 입력됨`}
+          >
             {[0, 1, 2, 3].map((idx) => {
               const isFilled = inputPin.length > idx;
               return (

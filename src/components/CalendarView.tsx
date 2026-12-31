@@ -17,6 +17,7 @@ import { ChecklistItem, Note, ReminderInfo } from '../types/note';
 import { getLunarDate } from '../utils/lunarCalendar';
 import { localDateString } from '../utils/localDate';
 import { getEffectiveLockState } from '../utils/pdfSourceLink';
+import { isOnboardingSampleNote } from '../utils/unifiedSearch';
 import {
   AnniversaryRepeat,
   CalendarStickerPickerModal,
@@ -63,6 +64,7 @@ interface DayCell {
 export const CalendarView: React.FC = () => {
   const notes = useNoteStore((s) => s.notes);
   const activeBoardId = useNoteStore((s) => s.activeBoardId);
+  const uiPrefs = useNoteStore((s) => s.uiPrefs);
   const selectedCalendarDate = useNoteStore((s) => s.selectedCalendarDate);
   const calendarViewMonth = useNoteStore((s) => s.calendarViewMonth);
   const lunarDisplayMode = useNoteStore((s) => s.lunarDisplayMode);
@@ -154,11 +156,15 @@ export const CalendarView: React.FC = () => {
   const month = currentDate.getMonth(); // 0-indexed
 
   const activeNotes = useMemo(
-    () => notes.filter((note) =>
-      !note.isDeleted && !note.isArchived &&
-      (activeBoardId === 'all' || note.boardId === activeBoardId)
-    ),
-    [notes, activeBoardId]
+    () => {
+      const hideSamples = Boolean(uiPrefs?.hideOnboardingSamples);
+      return notes.filter((note) =>
+        !note.isDeleted && !note.isArchived &&
+        (!hideSamples || !isOnboardingSampleNote(note)) &&
+        (activeBoardId === 'all' || note.boardId === activeBoardId)
+      );
+    },
+    [notes, activeBoardId, uiPrefs?.hideOnboardingSamples]
   );
 
   // Keep an undated note on the day it was created, even after editing it.
@@ -427,14 +433,15 @@ export const CalendarView: React.FC = () => {
               dateRoleLabel: roleLabel,
               timeStr: item.scheduledTime,
             });
-          } else if (item.scheduledDate === todayStr || item.dueDate === todayStr) {
+          }
+          if (item.scheduledDate === todayStr || item.dueDate === todayStr) {
             today.push({
               key: `chk_today_${note.id}_${item.id}`,
               kind: 'checklist_item',
               note,
               checklistItem: item,
               dateStr: todayStr,
-              dateRoleLabel: roleLabel,
+              dateRoleLabel: item.dueDate === todayStr ? '오늘 마감' : roleLabel,
               timeStr: item.scheduledTime,
             });
           }
@@ -805,7 +812,7 @@ export const CalendarView: React.FC = () => {
             [
               { id: 'calendar', label: '달력 보기' },
               { id: 'overdue', label: `기한 지남 (${overdueEntries.length})` },
-              { id: 'today', label: `오늘 (${todayEntries.length})` },
+              { id: 'today', label: `오늘 할 일 (${todayEntries.length})` },
               { id: 'unscheduled', label: `예정 없음 (${unscheduledNotes.length})` },
             ] as const
           ).map((tab) => {
@@ -1084,8 +1091,15 @@ export const CalendarView: React.FC = () => {
             style={styles.grid}
             {...(Platform.OS === 'web' ? ({ onKeyDown: handleCalendarGridKeyDown } as any) : {})}
           >
-            {calendarCells.map((cell) => {
+            {(() => {
+              const rovingTabDate = calendarCells.some((c) => c.dateStr === selectedCalendarDate)
+                ? selectedCalendarDate
+                : calendarCells.find((c) => c.isToday)?.dateStr ||
+                  calendarCells.find((c) => c.isCurrentMonth)?.dateStr ||
+                  calendarCells[0]?.dateStr;
+              return calendarCells.map((cell) => {
               const isSelected = cell.dateStr === selectedCalendarDate;
+              const isTabStop = cell.dateStr === rovingTabDate;
               const lunar = getLunarDate(cell.year, cell.month, cell.dayNumber);
               const exactSticker = calendarDateStickers[cell.dateStr];
               const resolvedSticker = resolveStickerForDate(cell.dateStr);
@@ -1121,6 +1135,7 @@ export const CalendarView: React.FC = () => {
                   aria-pressed={isSelected}
                   {...(Platform.OS === 'web'
                     ? ({
+                        tabIndex: isTabStop ? 0 : -1,
                         'aria-current': cell.isToday ? 'date' : undefined,
                         dataSet: { calendarDate: cell.dateStr },
                       } as any)
@@ -1209,7 +1224,8 @@ export const CalendarView: React.FC = () => {
                   </View>
                 </TouchableOpacity>
               );
-            })}
+              });
+            })()}
           </View>
 
           {/* Visual Legend: Stickers vs Schedule Markers */}

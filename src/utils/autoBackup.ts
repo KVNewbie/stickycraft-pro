@@ -107,7 +107,9 @@ export interface BackupSnapshotMeta {
 }
 
 export type AutoBackupPayloadInput = Omit<BackupPayload, 'version' | 'timestamp' | 'noteCount'>;
-export type AutoBackupPayloadSource = AutoBackupPayloadInput | (() => AutoBackupPayloadInput);
+export type AutoBackupPayloadSource =
+  | AutoBackupPayloadInput
+  | (() => AutoBackupPayloadInput | Promise<AutoBackupPayloadInput>);
 
 /**
  * 일반 백업 내보내기와 자동/안전 백업 모두 동일한 규칙으로 개별 메모 PIN 평문(lockPin)을 제거합니다.
@@ -137,7 +139,9 @@ async function writeSnapshotNow(
         }
 
         const payload =
-          typeof payloadOrFactory === 'function' ? payloadOrFactory() : payloadOrFactory;
+          typeof payloadOrFactory === 'function'
+            ? await payloadOrFactory()
+            : payloadOrFactory;
 
         const nowTs = Math.max(Date.now(), lastSnapshotTs + 1);
         lastSnapshotTs = nowTs;
@@ -174,6 +178,20 @@ async function writeSnapshotNow(
             // 손상된 스냅샷 기록은 빈 배열로 안전 복구
             list = [];
           }
+        }
+
+        // 동일 내용의 스냅샷을 반복 저장해 이전 정상 복원점을 밀어내지 않도록 timestamp 제외 후 중복 제거
+        const stripVolatileMeta = (raw: string): string =>
+          raw.replace(/"timestamp":\d+,?/, '');
+        const latestExisting = list[0];
+        const isDuplicateLatest =
+          !forceEvenIfDisabled &&
+          Boolean(latestExisting) &&
+          latestExisting.noteCount === newSnapshot.noteCount &&
+          stripVolatileMeta(latestExisting.data) === stripVolatileMeta(newSnapshot.data);
+
+        if (isDuplicateLatest) {
+          return;
         }
 
         // 최신 순으로 추가하고 최대 5개 유지
@@ -309,27 +327,48 @@ export async function exportAndShareBackupFile(jsonData: string): Promise<boolea
 }
 
 /**
- * 백업 JSON 파일 선택하여 읽어오기
+ * 백업 JSON 파일 선택 결과 상태 (취소와 읽기 오류 구분)
  */
-export async function pickAndReadBackupFile(): Promise<string | null> {
+export type PickBackupFileResult =
+  | { status: 'ok'; content: string }
+  | { status: 'cancelled' }
+  | { status: 'error'; message: string };
+
+/**
+ * 백업 JSON 파일 선택하여 읽어오기 (취소 / 오류 상태 포함)
+ */
+export async function pickAndReadBackupFileWithStatus(): Promise<PickBackupFileResult> {
   if (Platform.OS === 'web') {
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (res: PickBackupFileResult) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
       const input = document.createElement('input');
       input.type = 'file';
       input.accept = '.json,application/json';
       input.onchange = (e: any) => {
         const file = e.target.files?.[0];
         if (!file) {
-          resolve(null);
+          done({ status: 'cancelled' });
           return;
         }
         const reader = new FileReader();
         reader.onload = (event) => {
-          resolve(event.target?.result as string);
+          const text = event.target?.result;
+          if (typeof text === 'string') {
+            done({ status: 'ok', content: text });
+          } else {
+            done({ status: 'error', message: '백업 파일 내용을 텍스트로 읽지 못했습니다.' });
+          }
         };
-        reader.onerror = () => resolve(null);
+        reader.onerror = () =>
+          done({ status: 'error', message: '백업 파일을 읽는 중 오류가 발생했습니다.' });
         reader.readAsText(file);
       };
+      input.oncancel = () => done({ status: 'cancelled' });
       input.click();
     });
   } else {
@@ -344,14 +383,25 @@ export async function pickAndReadBackupFile(): Promise<string | null> {
         const content = await FileSystem.readAsStringAsync(asset.uri, {
           encoding: FileSystem.EncodingType.UTF8,
         });
-        return content;
+        return { status: 'ok', content };
       }
-      return null;
-    } catch (e) {
+      return { status: 'cancelled' };
+    } catch (e: any) {
       console.error('Document picker error:', e);
-      return null;
+      return {
+        status: 'error',
+        message: e?.message || '백업 파일을 여는 중 오류가 발생했습니다.',
+      };
     }
   }
+}
+
+/**
+ * 백업 JSON 파일 선택하여 읽어오기 (기존 호환 래퍼)
+ */
+export async function pickAndReadBackupFile(): Promise<string | null> {
+  const result = await pickAndReadBackupFileWithStatus();
+  return result.status === 'ok' ? result.content : null;
 }
 
 /**

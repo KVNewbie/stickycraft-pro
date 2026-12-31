@@ -1003,37 +1003,56 @@ export function syncLinkedChecklistCompletionInNotes(
     if (prevIt?.id) prevById.set(prevIt.id, prevIt);
   }
 
-  // (targetNoteId, targetItemId) -> desired completed boolean
-  const desiredSourceUpdates = new Map<string, { noteId: string; itemId: string; completed: boolean }>();
-  // Reverse: (sourceNoteId, sourceItemId) -> desired completed boolean for notes carrying from changedNoteId
-  const desiredDerivativeUpdates = new Map<string, { sourceNoteId: string; sourceItemId: string; completed: boolean }>();
+  // 양방향 연결 그래프 구축 (A -> B -> C 다단계 이월에서도 모든 연결 항목 동기화, 독립 사본 제외)
+  const adjacency = new Map<string, Set<string>>();
+  const addEdge = (a: string, b: string) => {
+    if (!adjacency.has(a)) adjacency.set(a, new Set());
+    if (!adjacency.has(b)) adjacency.set(b, new Set());
+    adjacency.get(a)!.add(b);
+    adjacency.get(b)!.add(a);
+  };
+  const registerChecklistEdges = (noteId: string, list: ChecklistItem[] | undefined) => {
+    for (const it of list || []) {
+      if (
+        it?.id &&
+        it.carriedFromNoteId &&
+        it.carriedFromItemId &&
+        it.linkCompletionToSource !== false
+      ) {
+        addEdge(`${noteId}::${it.id}`, `${it.carriedFromNoteId}::${it.carriedFromItemId}`);
+      }
+    }
+  };
+  for (const n of notes) {
+    if (!n || n.isDeleted) continue;
+    registerChecklistEdges(n.id, n.id === changedNoteId ? nextChecklist : n.checklist);
+  }
 
+  const targetCompletionByKey = new Map<string, boolean>();
   for (const nextIt of nextChecklist) {
     if (!nextIt?.id) continue;
     const prevIt = prevById.get(nextIt.id);
     const completionChanged = prevIt ? prevIt.completed !== nextIt.completed : nextIt.completed === true;
     if (!completionChanged) continue;
 
-    if (
-      nextIt.carriedFromNoteId &&
-      nextIt.carriedFromItemId &&
-      nextIt.linkCompletionToSource !== false
-    ) {
-      desiredSourceUpdates.set(`${nextIt.carriedFromNoteId}::${nextIt.carriedFromItemId}`, {
-        noteId: nextIt.carriedFromNoteId,
-        itemId: nextIt.carriedFromItemId,
-        completed: Boolean(nextIt.completed),
-      });
-    } else {
-      desiredDerivativeUpdates.set(`${changedNoteId}::${nextIt.id}`, {
-        sourceNoteId: changedNoteId,
-        sourceItemId: nextIt.id,
-        completed: Boolean(nextIt.completed),
-      });
+    const startKey = `${changedNoteId}::${nextIt.id}`;
+    const desiredCompleted = Boolean(nextIt.completed);
+    const visited = new Set<string>([startKey]);
+    const queue = [startKey];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const neighbors = adjacency.get(cur);
+      if (!neighbors) continue;
+      for (const nxt of neighbors) {
+        if (visited.has(nxt)) continue;
+        visited.add(nxt);
+        targetCompletionByKey.set(nxt, desiredCompleted);
+        queue.push(nxt);
+      }
     }
   }
 
-  if (desiredSourceUpdates.size === 0 && desiredDerivativeUpdates.size === 0) {
+  if (targetCompletionByKey.size === 0) {
     return { updatedNotes: notes, syncedNoteIds: [] };
   }
 
@@ -1044,34 +1063,15 @@ export function syncLinkedChecklistCompletionInNotes(
     }
     let noteMutated = false;
     const nextNoteChecklist = note.checklist.map((item) => {
-      if (!item) return item;
-      const srcUpdate = desiredSourceUpdates.get(`${note.id}::${item.id}`);
-      if (srcUpdate && item.completed !== srcUpdate.completed) {
-        noteMutated = true;
-        return {
-          ...item,
-          completed: srcUpdate.completed,
-          completedAt: srcUpdate.completed ? nowMs : undefined,
-        };
-      }
-      if (
-        item.carriedFromNoteId &&
-        item.carriedFromItemId &&
-        item.linkCompletionToSource !== false
-      ) {
-        const derivUpdate =
-          desiredDerivativeUpdates.get(`${item.carriedFromNoteId}::${item.carriedFromItemId}`) ||
-          desiredSourceUpdates.get(`${item.carriedFromNoteId}::${item.carriedFromItemId}`);
-        if (derivUpdate && item.completed !== derivUpdate.completed) {
-          noteMutated = true;
-          return {
-            ...item,
-            completed: derivUpdate.completed,
-            completedAt: derivUpdate.completed ? nowMs : undefined,
-          };
-        }
-      }
-      return item;
+      if (!item?.id) return item;
+      const desired = targetCompletionByKey.get(`${note.id}::${item.id}`);
+      if (desired === undefined || item.completed === desired) return item;
+      noteMutated = true;
+      return {
+        ...item,
+        completed: desired,
+        completedAt: desired ? nowMs : undefined,
+      };
     });
 
     if (!noteMutated) return note;

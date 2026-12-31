@@ -35,7 +35,7 @@ export function suppressNextEscapeKeyUp(): void {
       'keyup',
       (ev: KeyboardEvent) => {
         if (ev.key !== 'Escape') return;
-        if (Date.now() <= suppressKeyUpUntil) {
+        if ((ev as any).isComposing || (ev as any).keyCode === 229 || Date.now() <= suppressKeyUpUntil) {
           suppressKeyUpUntil = 0;
           ev.preventDefault?.();
           ev.stopImmediatePropagation?.();
@@ -90,6 +90,10 @@ export function useWebEscapeKey(
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || (e as any).repeat) return;
+      if ((e as any).isComposing || (e as any).keyCode === 229) {
+        suppressNextEscapeKeyUp();
+        return;
+      }
       if (getTopEscapeToken() !== token) return;
       suppressNextEscapeKeyUp();
       e.preventDefault?.();

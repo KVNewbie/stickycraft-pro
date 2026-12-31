@@ -451,6 +451,7 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
     draftAnswer: string;
   } | null>(null);
   const [isRecording, setIsRecording] = useState<boolean>(Boolean(autoStartVoiceRecording));
+  const [recordStopRequestCount, setRecordStopRequestCount] = useState<number>(0);
   const [recordingSec, setRecordingSec] = useState<number>(0);
 
   // 스키마 v2 Phase 3: 구간 찾아바꾸기(110), 개요(104), [[ 링크(166-167), 결정이력(161)
@@ -778,6 +779,11 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
   }, []);
 
   const handleRequestCloseWithAutosave = useCallback(async () => {
+    if (isRecording) {
+      setRecordStopRequestCount((c) => c + 1);
+      showToast('🎙️ 녹음을 안전하게 중지하고 있습니다. 저장 확인 후 닫아 주세요.');
+      return false;
+    }
     const savedSelection =
       selectionRange.end >= selectionRange.start
         ? { start: selectionRange.start, end: selectionRange.end }
@@ -792,7 +798,7 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
     }
     onClose();
     return true;
-  }, [flushAutosave, onClose, showToast, selectionRange, isEditMode]);
+  }, [flushAutosave, onClose, showToast, selectionRange, isEditMode, isRecording]);
 
   const handleSaveAndExitRef = useRef(handleRequestCloseWithAutosave);
   handleSaveAndExitRef.current = handleRequestCloseWithAutosave;
@@ -1371,8 +1377,14 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
       const nextIdx = (activeSearchMatchIndex + delta + searchMatches.length) % searchMatches.length;
       setActiveSearchMatchIndex(nextIdx);
       const target = searchMatches[nextIdx];
-      if (target && isEditMode) {
+      if (!target) return;
+      if (isEditMode) {
         contentInputRef.current?.restoreSelection(target);
+      } else {
+        setIsEditMode(true);
+        setTimeout(() => {
+          contentInputRef.current?.restoreSelection(target);
+        }, 40);
       }
     },
     [searchMatches, activeSearchMatchIndex, isEditMode]
@@ -1614,9 +1626,15 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
             {/* Audio Recording Toggle */}
             <TouchableOpacity
               style={[styles.iconBtn, isRecording && styles.iconBtnActiveRed]}
-              onPress={() => setIsRecording(!isRecording)}
+              onPress={() => {
+                if (isRecording) {
+                  setRecordStopRequestCount((c) => c + 1);
+                } else {
+                  setIsRecording(true);
+                }
+              }}
               accessibilityRole="button"
-              accessibilityLabel={isRecording ? '음성 녹음 패널 닫기' : '음성 녹음 시작'}
+              accessibilityLabel={isRecording ? '음성 녹음 중지 및 저장' : '음성 녹음 시작'}
             >
               <Mic size={18} color={isRecording ? '#EF4444' : effectiveTextColor} />
             </TouchableOpacity>
@@ -2429,9 +2447,51 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
               {isOutlineDrawerOpen && headings.length > 0 && (
                 <View style={{ backgroundColor: '#F8FAFC', borderRadius: 7, padding: 6, gap: 3 }}>
                   {headings.map((hd) => (
-                    <Text key={`hd_${hd.lineIndex}`} style={{ fontSize: 11, fontWeight: hd.level === 1 ? '800' : '600', color: '#1E293B', paddingLeft: (hd.level - 1) * 10 }}>
-                      {'• '} {hd.title} (줄 {hd.lineIndex + 1})
-                    </Text>
+                    <TouchableOpacity
+                      key={`hd_${hd.lineIndex}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${hd.title} (줄 ${hd.lineIndex + 1})로 이동`}
+                      onPress={() => {
+                        const lines = content.split('\n');
+                        let offset = 0;
+                        for (let i = 0; i < Math.min(hd.lineIndex, lines.length); i++) {
+                          offset += lines[i].length + 1;
+                        }
+                        const lineLen = lines[hd.lineIndex]?.length || 0;
+                        setIsEditMode(true);
+                        setTimeout(() => {
+                          if (contentInputRef.current) {
+                            contentInputRef.current.focus();
+                            contentInputRef.current.restoreSelection({
+                              start: offset,
+                              end: offset + lineLen,
+                            });
+                          } else {
+                            nativeBodyInputRef.current?.focus();
+                            nativeBodyInputRef.current?.setNativeProps?.({
+                              selection: { start: offset, end: offset + lineLen },
+                            });
+                          }
+                        }, 40);
+                        showToast(`📍 '${hd.title}' (줄 ${hd.lineIndex + 1}) 위치로 이동했습니다`);
+                      }}
+                      style={{
+                        paddingVertical: 4,
+                        paddingHorizontal: 6,
+                        borderRadius: 5,
+                        paddingLeft: 6 + (hd.level - 1) * 10,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: hd.level === 1 ? '800' : '600',
+                          color: '#1D4ED8',
+                        }}
+                      >
+                        {'• '} {hd.title} (줄 {hd.lineIndex + 1})
+                      </Text>
+                    </TouchableOpacity>
                   ))}
                 </View>
               )}
@@ -2608,6 +2668,7 @@ export const ColorNoteTextEditor: React.FC<ColorNoteTextEditorProps> = ({
           <View style={styles.audioStudioWrap}>
             <AudioRecordingStudio
               isRecording={isRecording}
+              stopRequestCount={recordStopRequestCount}
               onStopRecording={(newAudio) => {
                 setAudioNotes((prev) => [...prev, newAudio]);
                 setIsRecording(false);

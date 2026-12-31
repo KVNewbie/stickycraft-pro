@@ -146,8 +146,58 @@ export function registerPdfBinary(sourceDocId: string, bytes: Uint8Array): void 
   pdfBinaryRegistry.set(sourceDocId, bytes);
 }
 
-export async function persistPdfBinary(sourceDocId: string, bytes: Uint8Array): Promise<void> {
-  if (!sourceDocId || !bytes || bytes.byteLength === 0) return;
+const sessionOnlyPdfDocIds = new Set<string>();
+
+export function isPdfBinarySessionOnly(sourceDocId?: string): boolean {
+  if (!sourceDocId) return false;
+  return sessionOnlyPdfDocIds.has(sourceDocId);
+}
+
+async function deletePdfBinaryFromIdb(sourceDocId: string): Promise<boolean> {
+  const db = await openPdfBinaryIdb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PDF_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(PDF_IDB_STORE);
+      store.delete(sourceDocId);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+export async function deletePersistedPdfBinary(sourceDocId: string): Promise<void> {
+  if (!sourceDocId) return;
+  sessionOnlyPdfDocIds.delete(sourceDocId);
+  if (Platform.OS !== 'web' && FileSystem.documentDirectory) {
+    try {
+      const safeId = sourceDocId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const fileUri = `${FileSystem.documentDirectory}pdfcache_${safeId}.pdf`;
+      await FileSystem.deleteAsync(fileUri, { idempotent: true });
+    } catch {
+      // ignore missing file
+    }
+  }
+  await deletePdfBinaryFromIdb(sourceDocId).catch(() => {});
+  try {
+    await AsyncStorage.removeItem(`${PDF_STORAGE_PREFIX}${sourceDocId}`);
+  } catch {
+    // ignore
+  }
+}
+
+export async function persistPdfBinary(sourceDocId: string, bytes: Uint8Array): Promise<boolean> {
+  if (!sourceDocId || !bytes || bytes.byteLength === 0) return false;
   const copy = new Uint8Array(bytes.slice(0));
   pdfBinaryRegistry.set(sourceDocId, copy);
 
@@ -158,14 +208,18 @@ export async function persistPdfBinary(sourceDocId: string, bytes: Uint8Array): 
       await FileSystem.writeAsStringAsync(fileUri, uint8ArrayToBase64(copy), {
         encoding: FileSystem.EncodingType.Base64,
       });
-      return;
+      sessionOnlyPdfDocIds.delete(sourceDocId);
+      return true;
     } catch {
       // fall through to AsyncStorage fallback
     }
   }
 
   const savedToIdb = await writePdfBinaryToIdb(sourceDocId, copy);
-  if (savedToIdb) return;
+  if (savedToIdb) {
+    sessionOnlyPdfDocIds.delete(sourceDocId);
+    return true;
+  }
 
   // IndexedDB 미지원 환경(사파리 제한 모드·테스트 환경)용 소용량 폴백
   if (copy.byteLength <= 1_800_000) {
@@ -173,11 +227,15 @@ export async function persistPdfBinary(sourceDocId: string, bytes: Uint8Array): 
       const b64 = uint8ArrayToBase64(copy);
       if (b64) {
         await AsyncStorage.setItem(`${PDF_STORAGE_PREFIX}${sourceDocId}`, b64);
+        sessionOnlyPdfDocIds.delete(sourceDocId);
+        return true;
       }
     } catch {
-      // quota exceeded or unavailable — ignore safely
+      // quota exceeded or unavailable — mark session-only below
     }
   }
+  sessionOnlyPdfDocIds.add(sourceDocId);
+  return false;
 }
 
 export function getPdfBinary(sourceDocId?: string): Uint8Array | null {
@@ -354,7 +412,11 @@ export async function restorePdfBinariesFromBackup(
         failedDocIds.push(docId);
         continue;
       }
-      await persistPdfBinary(docId, bytes);
+      const persisted = await persistPdfBinary(docId, bytes);
+      if (!persisted) {
+        failedDocIds.push(docId);
+        continue;
+      }
       restoredCount++;
     } catch {
       failedDocIds.push(docId);
@@ -404,17 +466,22 @@ function bytesEqualExact(a: Uint8Array, b: Uint8Array): boolean {
 export async function reuseOrRegisterSharedPdfBinary(
   rawBytes: Uint8Array,
   preferredDocId?: string
-): Promise<{ sourceDocId: string; checksum: string; reused: boolean }> {
+): Promise<{ sourceDocId: string; checksum: string; reused: boolean; persisted: boolean }> {
   const checksum = computeFastPdfFingerprint(rawBytes);
   for (const [existingId, existingBytes] of pdfBinaryRegistry.entries()) {
     if (existingBytes && bytesEqualExact(existingBytes, rawBytes)) {
-      return { sourceDocId: existingId, checksum, reused: true };
+      return {
+        sourceDocId: existingId,
+        checksum,
+        reused: true,
+        persisted: !sessionOnlyPdfDocIds.has(existingId),
+      };
     }
   }
   const sourceDocId =
     preferredDocId || `pdfsrc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  await persistPdfBinary(sourceDocId, rawBytes);
-  return { sourceDocId, checksum, reused: false };
+  const persisted = await persistPdfBinary(sourceDocId, rawBytes);
+  return { sourceDocId, checksum, reused: false, persisted };
 }
 
 export function isPdfSourceDocReferencedByNotes(
@@ -443,6 +510,7 @@ export function pruneUnreferencedPdfBinaries(
       pdfBinaryRegistry.delete(docId);
       pdfJsPasswordCache.delete(docId);
       void releasePdfDocument(docId);
+      void deletePersistedPdfBinary(docId);
       removed.push(docId);
     }
   }

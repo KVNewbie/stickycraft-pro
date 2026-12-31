@@ -5,7 +5,8 @@ import {
   StudyPack,
   StudyPackItem,
 } from '../types/note';
-import { getSampleDocumentForNote } from '../constants/sampleDocuments';
+import { findMatchingSampleDocument } from '../constants/sampleDocuments';
+import { isOnboardingSampleNote } from './unifiedSearch';
 
 /**
  * 뷰어와 시험 범위 묶음이 동일한 PDF 전체 쪽 수를 사용하도록 계산합니다.
@@ -19,8 +20,11 @@ export function resolveStudyPackNoteTotalPages(note?: Note | null): number {
   if (typeof note.totalPages === 'number' && note.totalPages > 0) {
     return Math.round(note.totalPages);
   }
-  if (note.noteType === 'pdf' || Boolean(note.pdfName)) {
-    const sampleDoc = getSampleDocumentForNote(note.title, note.pdfName);
+  if (
+    (note.noteType === 'pdf' || Boolean(note.pdfName)) &&
+    (isOnboardingSampleNote(note) || Boolean(findMatchingSampleDocument(note.title, note.pdfName)))
+  ) {
+    const sampleDoc = findMatchingSampleDocument(note.title, note.pdfName);
     if (sampleDoc?.pages?.length) {
       return sampleDoc.pages.length;
     }
@@ -32,16 +36,19 @@ export function resolveStudyPackPagePreviewText(
   note?: Note | null,
   pageNumber = 1
 ): string {
-  if (!note) return '(PDF 원문 페이지)';
+  if (!note) return '(원본 PDF 문서를 찾을 수 없습니다 — 복구 필요)';
   const idx = Math.max(0, Math.round(pageNumber || 1) - 1);
   const direct = note.pdfPages?.[idx]?.content;
   if (direct && direct.trim()) return direct;
-  if (note.noteType === 'pdf' || Boolean(note.pdfName)) {
-    const sampleDoc = getSampleDocumentForNote(note.title, note.pdfName);
+  if (
+    (!Array.isArray(note.pdfPages) || note.pdfPages.length === 0) &&
+    (note.noteType === 'pdf' || Boolean(note.pdfName))
+  ) {
+    const sampleDoc = findMatchingSampleDocument(note.title, note.pdfName);
     const sampleText = sampleDoc?.pages?.[idx]?.content;
     if (sampleText && sampleText.trim()) return sampleText;
   }
-  return '(PDF 원문 페이지)';
+  return '(텍스트 없음 — 스캔 문서이거나 원본 PDF 복구/OCR이 필요합니다)';
 }
 
 export function validateAndParsePdfPageRange(
@@ -107,7 +114,28 @@ export function buildStudyPackSequence(
   ordered.forEach((item, itemIdx) => {
     const targetNote = noteMap.get(item.noteId) || null;
     const missing = !targetNote || Boolean(targetNote.isDeleted);
-    if (
+    if (item.kind === 'pdf_range' && Array.isArray(item.pageIds) && item.pageIds.length > 0) {
+      const pageIndexById = new Map<string, number>();
+      (targetNote?.pdfPages || []).forEach((pg, pgIdx) => {
+        if (pg?.id) pageIndexById.set(pg.id, pgIdx + 1);
+      });
+      item.pageIds.forEach((pid) => {
+        const hasPage = pageIndexById.has(pid);
+        const resolvedPageNum = hasPage ? pageIndexById.get(pid) : undefined;
+        const pageMissing = missing || !hasPage;
+        steps.push({
+          stepIndex: steps.length,
+          packItem: item,
+          packItemIndex: itemIdx,
+          note: targetNote,
+          isDeletedOrMissing: pageMissing,
+          pageNumber: resolvedPageNum,
+          label: `${item.title || targetNote?.title || 'PDF'} · ${
+            hasPage ? `P.${resolvedPageNum}` : '(이동/삭제된 쪽)'
+          }`,
+        });
+      });
+    } else if (
       item.kind === 'pdf_range' &&
       typeof item.startPage === 'number' &&
       typeof item.endPage === 'number'
@@ -174,11 +202,12 @@ export function advanceStudyPackStep(
       ? Math.min(steps.length - 1, curIdx + 1)
       : Math.max(0, curIdx - 1);
 
+  const isAdvancingPastLastStep = direction === 'next' && curIdx === steps.length - 1;
   const shouldMarkItemDone =
     direction === 'next' &&
-    curStep &&
-    (nextIdx > curIdx || curIdx === steps.length - 1) &&
-    steps[nextIdx]?.packItem.id !== curStep.packItem.id;
+    Boolean(curStep) &&
+    (isAdvancingPastLastStep ||
+      (nextIdx > curIdx && steps[nextIdx]?.packItem.id !== curStep.packItem.id));
 
   const updatedItems = (pack.items || []).map((it) =>
     shouldMarkItemDone && it.id === curStep.packItem.id

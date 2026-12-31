@@ -41,7 +41,7 @@ import {
 } from '../store/useNoteStore';
 import {
   exportAndShareBackupFile,
-  pickAndReadBackupFile,
+  pickAndReadBackupFileWithStatus,
   pickPdfBinaryFile,
   getAutoBackupHistory,
   saveAutoBackupSnapshotNow,
@@ -56,7 +56,11 @@ import {
   requestReminderPermission,
   ReminderCapabilityInfo,
 } from '../utils/reminderNotifications';
-import { persistPdfBinary, collectSyncPdfBinariesForNotes } from '../utils/pdfEngine';
+import {
+  persistPdfBinary,
+  collectPdfBinariesForNotes,
+  collectSyncPdfBinariesForNotes,
+} from '../utils/pdfEngine';
 import { formatLocalDateTime } from '../utils/localDate';
 import {
   inspectBackupPayload,
@@ -144,7 +148,7 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
   const [standaloneDiffReport, setStandaloneDiffReport] = useState<BackupComparisonReport | null>(null);
   const [jsonValidationError, setJsonValidationError] = useState<string | null>(null);
   const [showMigrationChecklist, setShowMigrationChecklist] = useState(false);
-  const [showAdvancedJson, setShowAdvancedJson] = useState(true);
+  const [showAdvancedJson, setShowAdvancedJson] = useState(false);
   const [postRestoreChecklist, setPostRestoreChecklist] = useState<{
     sourceLabel: string;
     items: Array<{ id: string; label: string; detail: string; ok: boolean }>;
@@ -499,8 +503,16 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
         return;
       }
       const restoredLabel = pendingRestore.savedAtLabel;
-      const restoredCount = pendingRestore.totalNotes;
+      const isSelectiveBoards =
+        selectedRestoreBoards.length > 0 &&
+        selectedRestoreBoards.length < pendingRestore.boardCount;
+      const appliedCount = Array.isArray(restoreOptions?.selectedNoteIds)
+        ? restoreOptions.selectedNoteIds.length
+        : pendingRestore.totalNotes;
       const sourceLabel = pendingRestore.sourceLabel;
+      const addCnt = pendingRestore.addedCount;
+      const overwriteCnt = pendingRestore.overwrittenCount;
+      const retainedCnt = pendingRestore.retainedCount;
       setPendingRestore(null);
       setSelectedRestoreBoards([]);
       setRestoreIncludeCalendarStickers(false);
@@ -509,7 +521,11 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
       setConflictResolutions({});
       await loadBackupHistory();
       buildPostRestoreChecklist(sourceLabel);
-      showStatus(`✓ ${restoredLabel} 백업(${restoredCount}개 메모)으로 복원했습니다.`);
+      showStatus(
+        isSelectiveBoards
+          ? `✓ ${restoredLabel} 백업에서 선택한 ${selectedRestoreBoards.length}개 보드(대상 ${appliedCount}개 메모)를 복원했습니다.`
+          : `✓ ${restoredLabel} 백업(적용 ${appliedCount}개 · 신규 ${addCnt} / 교체 ${overwriteCnt} / 유지 ${retainedCnt})으로 복원했습니다.`
+      );
     } finally {
       restoring.current = false;
       setIsRestoring(false);
@@ -610,6 +626,7 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
 
   const handleSaveLocalSnapshotNow = async () => {
     try {
+      const { binaries: collectedPdfBinaries } = await collectPdfBinariesForNotes(notes);
       await saveAutoBackupSnapshotNow(
         {
           schemaVersion: NOTE_SCHEMA_VERSION,
@@ -619,7 +636,7 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
           canvasBoardStrokes,
           calendarStickers: calendarDateStickers,
           lunarDisplayMode,
-          pdfBinaries: collectSyncPdfBinariesForNotes(notes),
+          pdfBinaries: collectedPdfBinaries,
           smartBoards: (smartBoards || []).filter((sb) => !sb.isBuiltIn),
           flashcards,
           canvasNoteLinks,
@@ -657,7 +674,13 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
   const handleRelinkMissingPdf = async (item: MissingPdfAssetItem) => {
     const picked = await pickPdfBinaryFile();
     if (!picked) return;
-    await persistPdfBinary(item.docId, picked.bytes);
+    const persisted = await persistPdfBinary(item.docId, picked.bytes);
+    if (!persisted) {
+      showError(
+        `'${item.pdfName}' 원본을 메모리에 불러왔지만 영구 저장소에 쓰지 못해 이번 세션에서만 열립니다. 저장 공간이나 브라우저 권한을 확인하세요.`
+      );
+      return;
+    }
     const prepareFn = useNoteStore.getState().prepareCompleteProjectBackup;
     if (typeof prepareFn === 'function') {
       const rechecked = await prepareFn(currentExportOptions);
@@ -841,9 +864,13 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
 
   // 2. 파일에서 백업 가져와 복원 미리보기 열기
   const handleImportFile = async () => {
-    const content = await pickAndReadBackupFile();
-    if (!content) return;
-    openRestorePreview(content, { sourceLabel: '백업 파일' });
+    const picked = await pickAndReadBackupFileWithStatus();
+    if (picked.status === 'cancelled') return;
+    if (picked.status === 'error') {
+      showError(picked.message);
+      return;
+    }
+    openRestorePreview(picked.content, { sourceLabel: '백업 파일' });
   };
 
   // 3. 텍스트 JSON 내보내기/복사 (PDF 원본 포함 완전 백업 JSON)
@@ -874,10 +901,17 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
   };
 
   const handleResetData = () => {
+    const runReset = async () => {
+      const ok = await resetToMockData();
+      if (!ok) {
+        showError('초기화 직전 안전 백업 저장에 실패해 초기화를 중단했습니다. 저장 공간을 확인한 뒤 다시 시도해 주세요.');
+        return;
+      }
+      onClose();
+    };
     if (Platform.OS === 'web') {
       if (window.confirm('예시 가이드 스티커 메모들로 초기화하시겠습니까? 현재 메모는 덮어씌워집니다.')) {
-        resetToMockData();
-        onClose();
+        void runReset();
       }
     } else {
       Alert.alert(
@@ -889,8 +923,7 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
             text: '초기화',
             style: 'destructive',
             onPress: () => {
-              resetToMockData();
-              onClose();
+              void runReset();
             },
           },
         ]
@@ -1701,7 +1734,13 @@ export const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
                   `pdfdoc_${issue.noteId}`;
                 const picked = await pickPdfBinaryFile();
                 if (!picked) return;
-                await persistPdfBinary(docId, picked.bytes);
+                const persisted = await persistPdfBinary(docId, picked.bytes);
+                if (!persisted) {
+                  showError(
+                    `'${issue.expectedFileName || issue.noteTitle}' 원본이 영구 저장소에 저장되지 않아 이번 세션에서만 열립니다.`
+                  );
+                  return;
+                }
                 showStatus(
                   `✓ '${issue.expectedFileName || issue.noteTitle}' 원본 PDF 바이너리를 다시 연결했습니다.`
                 );

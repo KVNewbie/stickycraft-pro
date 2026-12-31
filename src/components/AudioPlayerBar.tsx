@@ -588,6 +588,50 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
               onLayout={(e) => {
                 trackLayoutWidthRef.current = e.nativeEvent.layout.width;
               }}
+              accessibilityRole="adjustable"
+              accessibilityLabel="오디오 재생 위치 탐색"
+              accessibilityValue={{
+                min: 0,
+                max: Math.max(1, Math.round(duration)),
+                now: Math.round(currentTime),
+                text: `${formatSec(currentTime)} / ${formatSec(duration)}`,
+              }}
+              accessibilityActions={[
+                { name: 'increment', label: '5초 앞으로' },
+                { name: 'decrement', label: '5초 뒤로' },
+              ]}
+              onAccessibilityAction={(e) => {
+                if (e.nativeEvent.actionName === 'increment') {
+                  seekTo(Math.min(duration, currentTime + 5));
+                } else if (e.nativeEvent.actionName === 'decrement') {
+                  seekTo(Math.max(0, currentTime - 5));
+                }
+              }}
+              {...(Platform.OS === 'web'
+                ? ({
+                    role: 'slider',
+                    tabIndex: 0,
+                    'aria-valuemin': 0,
+                    'aria-valuemax': Math.max(1, Math.round(duration)),
+                    'aria-valuenow': Math.round(currentTime),
+                    'aria-valuetext': `${formatSec(currentTime)} / ${formatSec(duration)}`,
+                    onKeyDown: (e: any) => {
+                      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        seekTo(Math.min(duration, currentTime + 5));
+                      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        seekTo(Math.max(0, currentTime - 5));
+                      } else if (e.key === 'Home') {
+                        e.preventDefault();
+                        seekTo(0);
+                      } else if (e.key === 'End') {
+                        e.preventDefault();
+                        seekTo(duration);
+                      }
+                    },
+                  } as any)
+                : {})}
               style={styles.waveformContainer}
             >
               {hasLoopRegionVisual && (
@@ -653,6 +697,8 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
                 playbackSpeed !== 1.0 && styles.speedBtnActive,
               ]}
               onPress={cycleSpeed}
+              accessibilityRole="button"
+              accessibilityLabel={`재생 속도 ${playbackSpeed}배`}
               activeOpacity={0.75}
               hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
             >

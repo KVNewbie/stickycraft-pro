@@ -46,7 +46,7 @@ import {
 } from '../utils/autoBackup';
 import {
   NOTES_STORAGE_KEY,
-  persistNotes,
+  persistNotes as rawPersistNotes,
   persistRestoredData,
   recordBaselineNotes,
   setOnNotesMergedListener,
@@ -118,6 +118,9 @@ export interface BatchNoteUndoSnapshot {
   deletedAt?: number;
   color: NoteColorId;
   isInbox?: boolean;
+  changedFields?: Array<'boardId' | 'tags' | 'isArchived' | 'isDeleted' | 'color' | 'isInbox'>;
+  addedTags?: string[];
+  removedTags?: string[];
 }
 
 export interface PdfSourceLinkOpenResult {
@@ -178,7 +181,15 @@ function advanceRepeatingReminder(reminder: ReminderInfo, now: Date): ReminderIn
   if (repeat === 'none') {
     return { ...reminder, isCompleted: true };
   }
-  const scheduled = parseReminderScheduledDate(reminder);
+  const baseReminder: ReminderInfo =
+    reminder.baseDate
+      ? {
+          ...reminder,
+          date: reminder.baseDate,
+          time: reminder.baseTime ?? reminder.time,
+        }
+      : reminder;
+  const scheduled = parseReminderScheduledDate(baseReminder);
   if (!scheduled) {
     return { ...reminder, isCompleted: true };
   }
@@ -203,7 +214,10 @@ function advanceRepeatingReminder(reminder: ReminderInfo, now: Date): ReminderIn
   return {
     ...reminder,
     date: formatYmdLocal(next),
+    time: baseReminder.time,
     repeatDay: repeat === 'monthly' ? anchorDay : reminder.repeatDay,
+    baseDate: undefined,
+    baseTime: undefined,
     isCompleted: false,
   };
 }
@@ -441,6 +455,9 @@ interface NoteState {
   activeImageModalPins: import('../types/note').ImageAnnotationPin[] | null;
   isLoading: boolean;
   storageLoadError: string | null;
+  storageSaveError: string | null;
+  clearStorageSaveError: () => void;
+  retryPersistNotes: () => Promise<boolean>;
   isBackupModalOpen: boolean;
   openBackupModal: () => void;
   closeBackupModal: () => void;
@@ -491,7 +508,7 @@ interface NoteState {
   undoBatchNoteUpdate: (previousStates: BatchNoteUndoSnapshot[]) => void;
 
   // ColorNote 기능 4: 리마인더 & 알람
-  setNoteReminder: (id: string, reminder?: ReminderInfo) => void;
+  setNoteReminder: (id: string, reminder?: ReminderInfo, options?: { skipSchedule?: boolean }) => void;
   isReminderModalOpen: boolean;
   reminderTargetNote: Note | null;
   openReminderModal: (note: Note) => void;
@@ -649,7 +666,7 @@ interface NoteState {
     jsonData: string,
     options?: BackupImportOptions
   ) => Promise<boolean>;
-  resetToMockData: () => Promise<void>;
+  resetToMockData: () => Promise<boolean>;
 
   // 1. 발췌 독립 블록 (ExcerptBlock) 관리 액션
   addExcerptBlockToNote: (
@@ -700,6 +717,12 @@ interface NoteState {
     description?: string,
     icon?: string
   ) => SmartBoardDefinition;
+  updateSmartBoard: (
+    smartBoardId: string,
+    name: string,
+    query: SmartBoardQuery,
+    description?: string
+  ) => SmartBoardDefinition | null;
   deleteSmartBoard: (smartBoardId: string) => void;
 
   // 3. 빠른 수집함 & 웹 클립 (Quick Inbox)
@@ -1242,25 +1265,75 @@ function triggerAutoBackupForState(
     >
 ): void {
   if (!state.autoBackupEnabled) return;
-  // 디바운스 직전 불필요한 PDF 바이너리 인코딩/정규화를 피하기 위해 실제 기록 시점에 직렬화 입력을 평가합니다.
-  void saveAutoBackupSnapshot(() => ({
-    schemaVersion: NOTE_SCHEMA_VERSION,
-    notes: sanitizeNotesForBackup(state.notes),
-    boards: state.boards,
-    widgets: state.widgets,
-    canvasBoardStrokes: state.canvasBoardStrokes,
-    calendarStickers: state.calendarDateStickers,
-    lunarDisplayMode: state.lunarDisplayMode,
-    pdfBinaries: collectSyncPdfBinariesForNotes(state.notes),
-    smartBoards: (state.smartBoards || []).filter((sb) => !sb.isBuiltIn),
-    flashcards: state.flashcards || [],
-    canvasNoteLinks: state.canvasNoteLinks || [],
-    workspaceSession: state.workspaceSession || undefined,
-    studyPacks: state.studyPacks || [],
-    ocrGlossary: state.ocrGlossary || [],
-    canvasZones: state.canvasZones || [],
-  }));
+  // 디바운스 직전 불필요한 PDF 바이너리 인코딩/정규화를 피하기 위해 실제 기록 시점에 영구 저장소까지 포함해 평가합니다.
+  void saveAutoBackupSnapshot(async () => {
+    const { binaries } = await collectPdfBinariesForNotes(state.notes);
+    return {
+      schemaVersion: NOTE_SCHEMA_VERSION,
+      notes: sanitizeNotesForBackup(state.notes),
+      boards: state.boards,
+      widgets: state.widgets,
+      canvasBoardStrokes: state.canvasBoardStrokes,
+      calendarStickers: state.calendarDateStickers,
+      lunarDisplayMode: state.lunarDisplayMode,
+      pdfBinaries: binaries,
+      smartBoards: (state.smartBoards || []).filter((sb) => !sb.isBuiltIn),
+      flashcards: state.flashcards || [],
+      canvasNoteLinks: state.canvasNoteLinks || [],
+      workspaceSession: state.workspaceSession || undefined,
+      studyPacks: state.studyPacks || [],
+      ocrGlossary: state.ocrGlossary || [],
+      canvasZones: state.canvasZones || [],
+    };
+  });
 }
+
+const pendingFailedChangedIds = new Set<string>();
+const pendingFailedRemovedIds = new Set<string>();
+let pendingFailedReplaceAll = false;
+
+const persistNotes: typeof rawPersistNotes = (notes, options) => {
+  const opts = options || {};
+  const attemptedChanged = Array.from(opts.changedIds || []);
+  const attemptedRemoved = Array.from(opts.removedIds || []);
+  const attemptedReplaceAll = Boolean(opts.replaceAll);
+
+  return rawPersistNotes(notes, options)
+    .then((res) => {
+      if (attemptedReplaceAll) {
+        pendingFailedReplaceAll = false;
+        pendingFailedChangedIds.clear();
+        pendingFailedRemovedIds.clear();
+      } else {
+        for (const id of attemptedChanged) pendingFailedChangedIds.delete(id);
+        for (const id of attemptedRemoved) pendingFailedRemovedIds.delete(id);
+      }
+      if (
+        !pendingFailedReplaceAll &&
+        pendingFailedChangedIds.size === 0 &&
+        pendingFailedRemovedIds.size === 0 &&
+        useNoteStore.getState().storageSaveError
+      ) {
+        useNoteStore.setState({ storageSaveError: null });
+      }
+      return res;
+    })
+    .catch((err) => {
+      if (attemptedReplaceAll) {
+        pendingFailedReplaceAll = true;
+      } else {
+        for (const id of attemptedChanged) pendingFailedChangedIds.add(id);
+        for (const id of attemptedRemoved) pendingFailedRemovedIds.add(id);
+      }
+      const detail = err instanceof Error && err.message ? err.message : '';
+      const message = detail
+        ? `변경 사항 저장 실패: ${detail}`
+        : '변경 사항을 저장소에 기록하지 못했습니다. 저장 공간을 확인하고 다시 저장해 주세요.';
+      console.error('persistNotes failed:', err);
+      useNoteStore.setState({ storageSaveError: message });
+      throw err;
+    });
+};
 
 export const useNoteStore = create<NoteState>((set, get) => ({
   notes: [],
@@ -1277,6 +1350,28 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   penPrefs: createDefaultPenPreferences(),
   isLoading: true,
   storageLoadError: null,
+  storageSaveError: null,
+  clearStorageSaveError: () => set({ storageSaveError: null }),
+  retryPersistNotes: async () => {
+    try {
+      if (pendingFailedReplaceAll) {
+        await persistNotes(get().notes, { replaceAll: true });
+      } else if (pendingFailedChangedIds.size > 0 || pendingFailedRemovedIds.size > 0) {
+        await persistNotes(get().notes, {
+          changedIds: Array.from(pendingFailedChangedIds),
+          removedIds: Array.from(pendingFailedRemovedIds),
+        });
+      } else {
+        await persistNotes(get().notes, {
+          changedIds: get().notes.map((n) => n.id),
+        });
+      }
+      set({ storageSaveError: null });
+      return true;
+    } catch {
+      return false;
+    }
+  },
   isBackupModalOpen: false,
   openBackupModal: () => set({ isBackupModalOpen: true }),
   closeBackupModal: () => set({ isBackupModalOpen: false }),
@@ -1350,8 +1445,9 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       if (n.isDeleted || n.isArchived || !n.reminder || n.reminder.isCompleted) continue;
       const scheduled = parseReminderScheduledDate(n.reminder);
       if (scheduled && scheduled.getTime() <= now.getTime()) {
+        const effLock = getEffectiveLockState(state.notes, n);
         set({ activeAlarmNote: n });
-        showWebReminderNotification(n);
+        showWebReminderNotification(n, { isProtected: effLock.isProtected });
         break;
       }
     }
@@ -1367,11 +1463,18 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     now.setMinutes(now.getMinutes() + minutes);
     const newYMD = formatYmdLocal(now);
     const newTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const isRepeating = Boolean(target.reminder.repeat && target.reminder.repeat !== 'none');
     get().updateNote(noteId, {
       reminder: {
         ...target.reminder,
         date: newYMD,
         time: newTime,
+        ...(isRepeating
+          ? {
+              baseDate: target.reminder.baseDate || target.reminder.date,
+              baseTime: target.reminder.baseTime ?? target.reminder.time,
+            }
+          : {}),
         isCompleted: false,
       },
     });
@@ -2030,17 +2133,10 @@ export const useNoteStore = create<NoteState>((set, get) => ({
         isLoading: false,
       });
 
-      // 자동 백업 실행 (데이터 보존용 스냅샷 - PIN 평문 제외, 보드 직접 그린 필기 포함)
+      // 자동 백업 실행 (데이터 보존용 스냅샷 - 전체 스키마 통일, PIN 평문 제외, 보드 필기 및 v2 메타 포함)
       // 읽기 오류가 발생한 경우 기존 자동 백업을 빈 배열/샘플 데이터로 덮어쓰지 않음
       if (finalAutoBackup && !notesLoadError) {
-        saveAutoBackupSnapshot({
-          notes: sanitizeNotesForBackup(finalNotes),
-          boards: finalBoards,
-          widgets: finalWidgets,
-          canvasBoardStrokes: finalCanvasStrokes,
-          calendarStickers: parsedStickers,
-          lunarDisplayMode: finalLunar,
-        });
+        triggerAutoBackupForState(get());
       }
       if (!notesLoadError) {
         void resyncAllNoteReminders(migratedFinalNotes, parseReminderScheduledDate);
@@ -2321,6 +2417,23 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     });
     set({ notes: updatedNotes });
     persistNotes(updatedNotes, { changedIds: [id] }).catch(console.error);
+    // 잠금 변경 시 본인 및 해당 PDF를 참조하는 발췌 메모의 OS 알림 표시 상태를 갱신
+    for (const candidate of updatedNotes) {
+      if (candidate.isDeleted || candidate.isArchived || !candidate.reminder || candidate.reminder.isCompleted) {
+        continue;
+      }
+      const referencesLockedNote =
+        candidate.id === id ||
+        candidate.pdfSourceLink?.sourceNoteId === id ||
+        candidate.pdfSourceLinks?.some((l) => l?.sourceNoteId === id) ||
+        candidate.excerptBlocks?.some((b) => b?.sourceLink?.sourceNoteId === id);
+      if (referencesLockedNote) {
+        const effLock = getEffectiveLockState(updatedNotes, candidate);
+        void syncNoteReminderSchedule(candidate, parseReminderScheduledDate, {
+          isProtected: effLock.isProtected,
+        });
+      }
+    }
     triggerAutoBackupForState(get());
   },
 
@@ -2358,9 +2471,6 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       if (p?.sourceDocId) candidateDocIds.add(p.sourceDocId);
     }
     const updatedNotes = state.notes.filter((note) => note.id !== id);
-    if (candidateDocIds.size > 0) {
-      pruneUnreferencedPdfBinaries(updatedNotes, candidateDocIds);
-    }
     // 연관된 위젯, 캔버스 연결선, 해당 메모 소속 복습 카드 및 UI 참조 함께 정리
     const updatedWidgets = state.widgets.filter((w) => w.noteId !== id);
     const removedSet = new Set([id]);
@@ -2376,7 +2486,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       ...(flashcardsChanged ? { flashcards: updatedFlashcards } : {}),
       ...uiPatch,
     });
-    persistNotes(updatedNotes, { removedIds: [id] }).catch(console.error);
+    // 메모 삭제가 저장소에 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리
+    persistNotes(updatedNotes, { removedIds: [id] })
+      .then(() => {
+        if (candidateDocIds.size > 0) {
+          pruneUnreferencedPdfBinaries(get().notes, candidateDocIds);
+        }
+      })
+      .catch(console.error);
     void cancelNoteReminderNotification(id);
     AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(updatedWidgets)).catch(console.error);
     if (linksChanged) {
@@ -2405,9 +2522,6 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       }
     }
     const updatedNotes = state.notes.filter((n) => !n.isDeleted);
-    if (candidateDocIds.size > 0) {
-      pruneUnreferencedPdfBinaries(updatedNotes, candidateDocIds);
-    }
     const updatedWidgets = state.widgets.filter((w) => !deletedIds.has(w.noteId));
     const { nextLinks: updatedCanvasLinks, changed: linksChanged } =
       filterCanvasLinksExcludingNoteIds(state.canvasNoteLinks, deletedIds);
@@ -2421,7 +2535,14 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       ...(flashcardsChanged ? { flashcards: updatedFlashcards } : {}),
       ...uiPatch,
     });
-    persistNotes(updatedNotes, { removedIds: deletedIds }).catch(console.error);
+    // 휴지통 비우기 저장이 성공한 뒤에만 참조 없는 PDF 원본 바이너리를 정리
+    persistNotes(updatedNotes, { removedIds: deletedIds })
+      .then(() => {
+        if (candidateDocIds.size > 0) {
+          pruneUnreferencedPdfBinaries(get().notes, candidateDocIds);
+        }
+      })
+      .catch(console.error);
     for (const deletedId of deletedIds) {
       void cancelNoteReminderNotification(deletedId);
     }
@@ -2509,32 +2630,65 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     const addTagsClean = (patch.addTags || []).map(normTag).filter(Boolean);
     const removeTagsSet = new Set((patch.removeTags || []).map(normTag).filter(Boolean));
 
+    const changedFields: Array<'boardId' | 'tags' | 'isArchived' | 'isDeleted' | 'color' | 'isInbox'> = [];
+    if (patch.boardId !== undefined) changedFields.push('boardId');
+    if (addTagsClean.length > 0 || removeTagsSet.size > 0) changedFields.push('tags');
+    if (patch.isArchived !== undefined) changedFields.push('isArchived');
+    if (patch.isDeleted !== undefined) changedFields.push('isDeleted');
+    if (patch.color !== undefined) changedFields.push('color');
+    if (patch.isInbox !== undefined) changedFields.push('isInbox');
+
     const updatedNotes = state.notes.map((note) => {
       if (!idSet.has(note.id)) return note;
-      previousStates.push({
-        id: note.id,
-        boardId: note.boardId,
-        tags: [...(note.tags || [])],
-        isArchived: note.isArchived,
-        isDeleted: note.isDeleted,
-        deletedAt: note.deletedAt,
-        color: note.color,
-        isInbox: note.isInbox,
-      });
-
-      let nextTags = [...(note.tags || [])];
+      const origTags = [...(note.tags || [])];
+      let nextTags = [...origTags];
+      const actuallyRemovedTags: string[] = [];
       if (removeTagsSet.size > 0) {
-        nextTags = nextTags.filter((t) => !removeTagsSet.has(normTag(t)));
+        nextTags = nextTags.filter((t) => {
+          const hit = removeTagsSet.has(normTag(t));
+          if (hit) actuallyRemovedTags.push(t);
+          return !hit;
+        });
       }
+      const actuallyAddedTags: string[] = [];
       if (addTagsClean.length > 0) {
         const existingSet = new Set(nextTags.map(normTag));
         for (const t of addTagsClean) {
           if (!existingSet.has(t)) {
             nextTags.push(t);
+            actuallyAddedTags.push(t);
             existingSet.add(t);
           }
         }
       }
+
+      const perNoteChangedFields: Array<'boardId' | 'tags' | 'isArchived' | 'isDeleted' | 'color' | 'isInbox'> = [];
+      if (patch.boardId !== undefined) perNoteChangedFields.push('boardId');
+      if (actuallyAddedTags.length > 0 || actuallyRemovedTags.length > 0) {
+        perNoteChangedFields.push('tags');
+      }
+      if (patch.isArchived !== undefined) perNoteChangedFields.push('isArchived');
+      if (patch.isDeleted !== undefined) perNoteChangedFields.push('isDeleted');
+      if (patch.color !== undefined) perNoteChangedFields.push('color');
+      if (patch.isInbox !== undefined) perNoteChangedFields.push('isInbox');
+
+      if (perNoteChangedFields.length === 0) {
+        return note;
+      }
+
+      previousStates.push({
+        id: note.id,
+        boardId: note.boardId,
+        tags: origTags,
+        isArchived: note.isArchived,
+        isDeleted: note.isDeleted,
+        deletedAt: note.deletedAt,
+        color: note.color,
+        isInbox: note.isInbox,
+        changedFields: perNoteChangedFields,
+        ...(actuallyAddedTags.length > 0 ? { addedTags: actuallyAddedTags } : {}),
+        ...(actuallyRemovedTags.length > 0 ? { removedTags: actuallyRemovedTags } : {}),
+      });
 
       const nextIsDeleted =
         patch.isDeleted !== undefined ? patch.isDeleted : note.isDeleted;
@@ -2609,15 +2763,37 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       const snap = prevMap.get(note.id);
       if (!snap) return note;
       changedIds.push(note.id);
+      const fieldSet = snap.changedFields ? new Set(snap.changedFields) : null;
+      const shouldRestore = (field: 'boardId' | 'tags' | 'isArchived' | 'isDeleted' | 'color' | 'isInbox') =>
+        fieldSet ? fieldSet.has(field) : true;
+      const restoredTags = (() => {
+        if (!shouldRestore('tags')) return undefined;
+        if (snap.addedTags || snap.removedTags) {
+          const norm = (t: string) => t.trim().replace(/^#/, '');
+          const addedSet = new Set((snap.addedTags || []).map(norm));
+          let merged = (note.tags || []).filter((t) => !addedSet.has(norm(t)));
+          const existingSet = new Set(merged.map(norm));
+          for (const rt of snap.removedTags || []) {
+            if (!existingSet.has(norm(rt))) {
+              merged.push(rt);
+              existingSet.add(norm(rt));
+            }
+          }
+          return merged;
+        }
+        if (snap.changedFields) return undefined;
+        return [...(snap.tags || [])];
+      })();
       return {
         ...note,
-        boardId: snap.boardId ?? note.boardId,
-        tags: [...(snap.tags || [])],
-        isArchived: snap.isArchived,
-        isDeleted: snap.isDeleted,
-        deletedAt: snap.deletedAt,
-        color: snap.color ?? note.color,
-        ...('isInbox' in snap ? { isInbox: snap.isInbox } : {}),
+        ...(shouldRestore('boardId') ? { boardId: snap.boardId ?? note.boardId } : {}),
+        ...(restoredTags !== undefined ? { tags: restoredTags } : {}),
+        ...(shouldRestore('isArchived') ? { isArchived: snap.isArchived } : {}),
+        ...(shouldRestore('isDeleted')
+          ? { isDeleted: snap.isDeleted, deletedAt: snap.deletedAt }
+          : {}),
+        ...(shouldRestore('color') ? { color: snap.color ?? note.color } : {}),
+        ...(shouldRestore('isInbox') && 'isInbox' in snap ? { isInbox: snap.isInbox } : {}),
         updatedAt: now,
       };
     });
@@ -2643,7 +2819,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   },
 
   // ColorNote 기능 4: 리마인더 & 알람
-  setNoteReminder: (id, reminder) => {
+  setNoteReminder: (id, reminder, options) => {
     const state = get();
     const updatedNotes = state.notes.map((note) =>
       note.id === id ? { ...note, reminder, updatedAt: Date.now() } : note
@@ -2651,9 +2827,11 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     set({ notes: updatedNotes });
     persistNotes(updatedNotes, { changedIds: [id] }).catch(console.error);
     const updatedTarget = updatedNotes.find((n) => n.id === id);
-    if (updatedTarget) {
+    if (updatedTarget && !options?.skipSchedule) {
+      const effLock = getEffectiveLockState(updatedNotes, updatedTarget);
       void syncNoteReminderSchedule(updatedTarget, parseReminderScheduledDate, {
         requestPermissionIfNeeded: Boolean(reminder),
+        isProtected: effLock.isProtected,
       });
     }
     triggerAutoBackupForState(get());
@@ -3267,12 +3445,16 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   toggleFilterImages: () => set((s) => ({ filters: { ...s.filters, onlyHasImages: !s.filters.onlyHasImages } })),
   toggleFilterChecklist: () => set((s) => ({ filters: { ...s.filters, onlyChecklist: !s.filters.onlyChecklist } })),
   resetFilters: () =>
-    set({
-      filters: initialFilters,
+    set((s) => ({
+      filters: {
+        ...initialFilters,
+        listLayout: s.filters.listLayout,
+        sortBy: s.filters.sortBy,
+      },
       activeSmartBoardId: null,
       searchScopeToCurrentBoard: false,
       searchIncludeArchived: false,
-    }),
+    })),
   setIsSearchOpen: (open) =>
     set((s) => ({
       isSearchOpen: open,
@@ -3882,7 +4064,7 @@ export const useNoteStore = create<NoteState>((set, get) => ({
 
     if (restoreInProgress) return false;
     restoreInProgress = true;
-    const prevPdfBinaries = collectSyncPdfBinariesForNotes(state.notes);
+    const { binaries: prevPdfBinaries } = await collectPdfBinariesForNotes(state.notes);
     try {
       // 복원 직전 안전 백업: 복원으로 변경될 수 있는 모든 데이터(메모·보드·위젯·필기·스마트보드·복습카드·캔버스연결·작업세션·PDF원본·v2메타)를 함께 스냅샷으로 보존
       await saveAutoBackupSnapshotNow(
@@ -4262,8 +4444,81 @@ export const useNoteStore = create<NoteState>((set, get) => ({
   },
 
   resetToMockData: async () => {
+    const prevState = get();
+    // 예시 초기화 직전에도 현재 작업을 안전 복구점으로 먼저 보존 (미열람 PDF 원본 포함)
+    if (!prevState.storageLoadError && prevState.notes.length > 0) {
+      try {
+        const { binaries: prevPdfBinaries } = await collectPdfBinariesForNotes(prevState.notes);
+        await saveAutoBackupSnapshotNow(
+          {
+            schemaVersion: NOTE_SCHEMA_VERSION,
+            notes: sanitizeNotesForBackup(prevState.notes),
+            boards: prevState.boards,
+            widgets: prevState.widgets,
+            canvasBoardStrokes: prevState.canvasBoardStrokes,
+            calendarStickers: prevState.calendarDateStickers,
+            lunarDisplayMode: prevState.lunarDisplayMode,
+            pdfBinaries: prevPdfBinaries,
+            smartBoards: (prevState.smartBoards || []).filter((sb) => !sb.isBuiltIn),
+            flashcards: prevState.flashcards || [],
+            canvasNoteLinks: prevState.canvasNoteLinks || [],
+            workspaceSession: prevState.workspaceSession || undefined,
+            studyPacks: prevState.studyPacks || [],
+            ocrGlossary: prevState.ocrGlossary || [],
+            canvasZones: prevState.canvasZones || [],
+          },
+          true
+        );
+      } catch (err) {
+        console.warn('Safety backup before resetToMockData failed:', err);
+        return false;
+      }
+    }
     const validMockIds = new Set(INITIAL_MOCK_NOTES.map((n) => n.id));
-    const nextWidgets = get().widgets.filter((w) => validMockIds.has(w.noteId));
+    const nextWidgets = prevState.widgets.filter((w) => validMockIds.has(w.noteId));
+    const backupEntries: Array<[string, string | null]> = [];
+    const writeKeys = [
+      STORAGE_KEY_BOARDS,
+      STORAGE_KEY_WIDGETS,
+      STORAGE_KEY_CANVAS_STROKES,
+      STORAGE_KEY_FLASHCARDS,
+      STORAGE_KEY_CANVAS_LINKS,
+      STORAGE_KEY_SMART_BOARDS,
+      STORAGE_KEY_STUDY_PACKS,
+      STORAGE_KEY_OCR_GLOSSARY,
+      STORAGE_KEY_CANVAS_ZONES,
+      STORAGE_KEY_CALENDAR_VIEW,
+      STORAGE_KEY_WORKSPACE_SESSION,
+    ];
+    try {
+      for (const k of writeKeys) {
+        backupEntries.push([k, await AsyncStorage.getItem(k)]);
+      }
+      await persistNotes(INITIAL_MOCK_NOTES, { replaceAll: true });
+      await AsyncStorage.setItem(STORAGE_KEY_BOARDS, JSON.stringify(DEFAULT_BOARDS));
+      await AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(nextWidgets));
+      await AsyncStorage.setItem(STORAGE_KEY_CANVAS_STROKES, JSON.stringify([]));
+      await AsyncStorage.setItem(STORAGE_KEY_FLASHCARDS, JSON.stringify([]));
+      await AsyncStorage.setItem(STORAGE_KEY_CANVAS_LINKS, JSON.stringify([]));
+      await AsyncStorage.setItem(STORAGE_KEY_SMART_BOARDS, JSON.stringify([]));
+      await AsyncStorage.setItem(STORAGE_KEY_STUDY_PACKS, JSON.stringify([]));
+      await AsyncStorage.setItem(STORAGE_KEY_OCR_GLOSSARY, JSON.stringify([]));
+      await AsyncStorage.setItem(STORAGE_KEY_CANVAS_ZONES, JSON.stringify([]));
+      await AsyncStorage.removeItem(STORAGE_KEY_CALENDAR_VIEW);
+      await AsyncStorage.removeItem(STORAGE_KEY_WORKSPACE_SESSION);
+    } catch (err) {
+      console.warn('resetToMockData write failed, rolling back:', err);
+      try {
+        await rawPersistNotes(prevState.notes, { replaceAll: true });
+        for (const [k, prevVal] of backupEntries) {
+          if (prevVal === null) await AsyncStorage.removeItem(k);
+          else await AsyncStorage.setItem(k, prevVal);
+        }
+      } catch (rbErr) {
+        console.warn('resetToMockData rollback failed:', rbErr);
+      }
+      return false;
+    }
     set({
       notes: INITIAL_MOCK_NOTES,
       boards: DEFAULT_BOARDS,
@@ -4284,19 +4539,8 @@ export const useNoteStore = create<NoteState>((set, get) => ({
       selectedCalendarDate: localDateString(),
       calendarViewMonth: localDateString().slice(0, 7),
     });
-    await persistNotes(INITIAL_MOCK_NOTES, { replaceAll: true });
-    await AsyncStorage.setItem(STORAGE_KEY_BOARDS, JSON.stringify(DEFAULT_BOARDS));
-    await AsyncStorage.setItem(STORAGE_KEY_WIDGETS, JSON.stringify(nextWidgets));
-    await AsyncStorage.setItem(STORAGE_KEY_CANVAS_STROKES, JSON.stringify([]));
-    await AsyncStorage.setItem(STORAGE_KEY_FLASHCARDS, JSON.stringify([]));
-    await AsyncStorage.setItem(STORAGE_KEY_CANVAS_LINKS, JSON.stringify([]));
-    await AsyncStorage.setItem(STORAGE_KEY_SMART_BOARDS, JSON.stringify([]));
-    await AsyncStorage.setItem(STORAGE_KEY_STUDY_PACKS, JSON.stringify([]));
-    await AsyncStorage.setItem(STORAGE_KEY_OCR_GLOSSARY, JSON.stringify([]));
-    await AsyncStorage.setItem(STORAGE_KEY_CANVAS_ZONES, JSON.stringify([]));
-    await AsyncStorage.removeItem(STORAGE_KEY_CALENDAR_VIEW);
-    await AsyncStorage.removeItem(STORAGE_KEY_WORKSPACE_SESSION);
     triggerAutoBackupForState(get());
+    return true;
   },
 
   // 1. 발췌 독립 블록 (ExcerptBlock) 관리 액션
@@ -4522,6 +4766,40 @@ export const useNoteStore = create<NoteState>((set, get) => ({
     set({ smartBoards: nextSmartBoards, activeSmartBoardId: newBoard.id });
     AsyncStorage.setItem(STORAGE_KEY_SMART_BOARDS, JSON.stringify(customOnly)).catch(console.error);
     return newBoard;
+  },
+
+  updateSmartBoard: (smartBoardId, name, query, description) => {
+    const state = get();
+    const existing = state.smartBoards.find((sb) => sb.id === smartBoardId);
+    if (!existing || existing.isBuiltIn) return null;
+    const cleanName = (name || existing.name || '사용자 스마트 보드').trim();
+    const updatedBoard: SmartBoardDefinition = {
+      ...existing,
+      name: cleanName,
+      description:
+        description?.trim() ||
+        [
+          query.searchQuery ? `검색: "${query.searchQuery}"` : '',
+          query.color ? `색상: ${query.color}` : '',
+          query.tags?.length ? `태그: #${query.tags.join(' #')}` : '',
+          query.onlyPinned ? '고정 메모' : '',
+          query.onlyHasImages ? '사진 포함' : '',
+          query.onlyChecklist ? '체크리스트' : '',
+          query.hasUncompletedChecklist ? '미완료 할 일' : '',
+          query.onlyWithExcerpts ? '발췌 포함' : '',
+        ]
+          .filter(Boolean)
+          .join(' · ') ||
+        '저장된 맞춤 검색 조건',
+      query: { ...query },
+    };
+    const nextSmartBoards = state.smartBoards.map((sb) =>
+      sb.id === smartBoardId ? updatedBoard : sb
+    );
+    const customOnly = nextSmartBoards.filter((sb) => !sb.isBuiltIn);
+    set({ smartBoards: nextSmartBoards });
+    AsyncStorage.setItem(STORAGE_KEY_SMART_BOARDS, JSON.stringify(customOnly)).catch(console.error);
+    return updatedBoard;
   },
 
   deleteSmartBoard: (smartBoardId) => {

@@ -29,6 +29,7 @@ import {
 
 interface AudioRecordingStudioProps {
   isRecording: boolean;
+  stopRequestCount?: number;
   onStopRecording: (audioNote: AudioNote) => void;
   onCancelRecording: () => void;
   audioNotes?: AudioNote[];
@@ -39,6 +40,7 @@ type RecorderStatus = 'idle' | 'initializing' | 'recording' | 'saving' | 'error'
 
 export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
   isRecording,
+  stopRequestCount = 0,
   onStopRecording,
   onCancelRecording,
   audioNotes = [],
@@ -274,6 +276,23 @@ export const AudioRecordingStudio: React.FC<AudioRecordingStudioProps> = ({
       );
     }
   };
+
+  const handleDoneRecordingRef = useRef(handleDoneRecording);
+  handleDoneRecordingRef.current = handleDoneRecording;
+  const lastHandledStopRequestRef = useRef(stopRequestCount);
+  useEffect(() => {
+    if (stopRequestCount === lastHandledStopRequestRef.current) return;
+    lastHandledStopRequestRef.current = stopRequestCount;
+    if (!isRecording) return;
+    if (recorderStatus === 'recording') {
+      void handleDoneRecordingRef.current();
+    } else if (recorderStatus === 'initializing') {
+      cleanupSession();
+      setRecorderStatus('idle');
+      setRecorderError(null);
+      onCancelRecording();
+    }
+  }, [stopRequestCount, isRecording, recorderStatus, onCancelRecording]);
 
   const handleCancel = () => {
     if (recorderStatus === 'recording' && !showCancelPrompt) {

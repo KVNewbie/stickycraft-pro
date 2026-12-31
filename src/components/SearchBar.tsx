@@ -397,7 +397,7 @@ export const SearchBar: React.FC = () => {
       {/* Search Input Row + Scope Chips right beside input */}
       <View style={styles.searchTopRow}>
         <View style={styles.inputWrapper}>
-          <Search size={16} color="#94A3B8" />
+          <Search size={16} color="#64748B" />
           <TextInput
             ref={searchInputRef}
             style={[
@@ -407,7 +407,7 @@ export const SearchBar: React.FC = () => {
             placeholder="메모·PDF 검색"
             accessibilityLabel="메모·PDF 검색"
             autoFocus
-            placeholderTextColor="#94A3B8"
+            placeholderTextColor="#64748B"
             value={filters.searchQuery}
             onChangeText={(txt) => {
               setSearchQuery(txt);
@@ -843,7 +843,7 @@ export const SearchBar: React.FC = () => {
       {isSearchingText && (
         <View style={styles.unifiedResultsContainer}>
           <View style={styles.indexHeader}>
-            <Text style={styles.indexTitle} numberOfLines={1}>
+            <Text style={styles.indexTitle} numberOfLines={1} accessibilityLiveRegion="polite">
               통합 검색 결과 ({filteredMatches.length}건) ·{' '}
               {effectiveSearchBoardId === 'all' ? '전체 보드' : `현재 보드(${currentBoardName})`}
             </Text>

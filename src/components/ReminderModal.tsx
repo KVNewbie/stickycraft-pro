@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { parseReminderScheduledDate, useNoteStore } from '../store/useNoteStore';
+import { getEffectiveLockState } from '../utils/pdfSourceLink';
 import { Note, ReminderInfo } from '../types/note';
 import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 import {
@@ -170,16 +171,18 @@ export const ReminderModal: React.FC<Props> = ({ visible, note, onClose }) => {
     setIsSaving(true);
     setSaveError('');
     try {
-      setNoteReminder(note.id, reminder);
+      setNoteReminder(note.id, reminder, { skipSchedule: true });
       const updatedNote: Note = {
         ...note,
         reminder,
         updatedAt: Date.now(),
       };
+      const allNotes = useNoteStore.getState().notes;
+      const isProtected = getEffectiveLockState(allNotes, updatedNote).isProtected;
       const result = await syncNoteReminderScheduleWithStatus(
         updatedNote,
         parseReminderScheduledDate,
-        { requestPermissionIfNeeded: true }
+        { requestPermissionIfNeeded: true, isProtected }
       );
       setScheduleStatus(result);
       setSavedNoticeVisible(true);

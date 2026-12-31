@@ -40,7 +40,32 @@ export const FUTURE_WEEKLY_PRE_SCHEDULE_COUNT = 6;
 let handlerInitialized = false;
 const scheduledIdMemoryCache = new Map<string, string[]>();
 const lastScheduleStatusByNoteId = new Map<string, ReminderScheduleResult>();
+const noteScheduleQueueMap = new Map<string, Promise<unknown>>();
+const noteScheduleGenerationMap = new Map<string, number>();
 let idMapLoadedFromStorage = false;
+
+function runSerializedForNote<T>(noteId: string, fn: (myGen: number) => Promise<T>): Promise<T> {
+  const myGen = (noteScheduleGenerationMap.get(noteId) || 0) + 1;
+  noteScheduleGenerationMap.set(noteId, myGen);
+  const prev = noteScheduleQueueMap.get(noteId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(() => fn(myGen));
+  noteScheduleQueueMap.set(noteId, next);
+  return next;
+}
+
+function resolveAnchorDayOfMonth(reminder: ReminderInfo, fallbackDate: Date): number {
+  if (typeof reminder.repeatDay === 'number' && reminder.repeatDay >= 1 && reminder.repeatDay <= 31) {
+    return reminder.repeatDay;
+  }
+  const srcDateStr = reminder.baseDate || reminder.date;
+  if (typeof srcDateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(srcDateStr)) {
+    const parsedDay = Number(srcDateStr.split('-')[2]);
+    if (parsedDay >= 1 && parsedDay <= 31) return parsedDay;
+  }
+  return fallbackDate.getDate();
+}
 
 export function computeRepeatingDatesForPreSchedule(
   reminder: ReminderInfo,
@@ -53,7 +78,7 @@ export function computeRepeatingDatesForPreSchedule(
   }
 
   const dates: Date[] = [new Date(firstScheduledDate.getTime())];
-  const anchorDay = reminder.repeatDay || firstScheduledDate.getDate();
+  const anchorDay = resolveAnchorDayOfMonth(reminder, firstScheduledDate);
   let current = new Date(firstScheduledDate.getTime());
 
   for (let i = 1; i < maxCount; i++) {
@@ -179,7 +204,7 @@ export function getReminderCapabilityInfo(): ReminderCapabilityInfo {
       webPermission: 'unsupported',
       summaryLabel: '모바일 OS 백그라운드 예약 알림 지원',
       detailDescription:
-        '앱을 닫거나 화면이 잠겨 있어도 설정한 시각에 기기 OS 알림 센터로 예약 알림이 울립니다.',
+        '기기 전원이 켜진 상태에서 앱을 닫거나 화면이 잠겨 있어도 설정한 시각에 OS 알림 센터로 예약 알림이 울립니다.',
     };
   }
 
@@ -192,7 +217,7 @@ export function getReminderCapabilityInfo(): ReminderCapabilityInfo {
     webPermission,
     summaryLabel: '웹 브라우저 제한 (앱 탭이 열려 있을 때만 동작)',
     detailDescription:
-      '웹 브라우저에서는 페이지나 브라우저가 닫히면 예약 알림이 백그라운드에서 실행되지 않습니다. 탭이 열려 있을 때는 인앱 알람 및 브라우저 알림으로 안내하며, 기기를 꺼두어도 울리는 예약 알림은 Android/iOS 앱에서 지원됩니다.',
+      '웹 브라우저에서는 페이지나 브라우저가 닫히면 예약 알림이 백그라운드에서 실행되지 않습니다. 탭이 열려 있을 때는 인앱 알람 및 브라우저 알림으로 안내하며, 기기 전원이 켜진 상태에서의 앱 백그라운드 예약 알림은 Android/iOS 앱에서 지원됩니다.',
   };
 }
 
@@ -480,14 +505,6 @@ export async function syncNoteReminderScheduleWithStatus(
   parseScheduledDate: (reminder?: ReminderInfo) => Date | null,
   options?: { requestPermissionIfNeeded?: boolean; isProtected?: boolean }
 ): Promise<ReminderScheduleResult> {
-  const triggerInfo = formatNextReminderTrigger(note?.reminder, parseScheduledDate);
-  const recordResult = (res: ReminderScheduleResult): ReminderScheduleResult => {
-    if (note?.id) {
-      lastScheduleStatusByNoteId.set(note.id, res);
-    }
-    return res;
-  };
-
   if (!note?.id) {
     return {
       status: 'in_app_only',
@@ -501,12 +518,30 @@ export async function syncNoteReminderScheduleWithStatus(
       nextTriggerLabel: null,
     };
   }
+  return runSerializedForNote(note.id, (myGen) =>
+    syncNoteReminderScheduleInner(note, parseScheduledDate, options, myGen)
+  );
+}
+
+async function syncNoteReminderScheduleInner(
+  note: Note,
+  parseScheduledDate: (reminder?: ReminderInfo) => Date | null,
+  options: { requestPermissionIfNeeded?: boolean; isProtected?: boolean } | undefined,
+  myGen: number
+): Promise<ReminderScheduleResult> {
+  const triggerInfo = formatNextReminderTrigger(note?.reminder, parseScheduledDate);
+  const recordResult = (res: ReminderScheduleResult): ReminderScheduleResult => {
+    if (note?.id) {
+      lastScheduleStatusByNoteId.set(note.id, res);
+    }
+    return res;
+  };
   await loadScheduledIdMap();
 
-  // First cancel any existing scheduled OS notification(s) for this note
   const prevIds = scheduledIdMemoryCache.get(note.id) || [];
   const Notif = getExpoNotificationsModule();
-  if (prevIds.length > 0) {
+  const cancelPrevIds = async () => {
+    if (prevIds.length === 0) return;
     scheduledIdMemoryCache.delete(note.id);
     if (Notif && typeof Notif.cancelScheduledNotificationAsync === 'function') {
       for (const prevId of prevIds) {
@@ -517,7 +552,7 @@ export async function syncNoteReminderScheduleWithStatus(
         }
       }
     }
-  }
+  };
 
   const repeat = note.reminder?.repeat || 'none';
   const isNativeOs = Boolean(Notif && typeof Notif.scheduleNotificationAsync === 'function');
@@ -528,6 +563,7 @@ export async function syncNoteReminderScheduleWithStatus(
     !note.reminder ||
     note.reminder.isCompleted
   ) {
+    await cancelPrevIds();
     await saveScheduledIdMap();
     return recordResult({
       status: 'in_app_only',
@@ -542,11 +578,62 @@ export async function syncNoteReminderScheduleWithStatus(
     });
   }
 
-  const scheduledDate = parseScheduledDate(note.reminder);
+  const resolveNextFutureAnchor = (
+    rem: ReminderInfo,
+    nowMs: number
+  ): Date | null => {
+    const anchorRem: ReminderInfo = {
+      ...rem,
+      date: rem.baseDate || rem.date,
+      time: rem.baseTime ?? rem.time,
+    };
+    const base = parseScheduledDate(anchorRem);
+    if (!base) return null;
+    const candidate = new Date(base.getTime());
+    const anchorDay = resolveAnchorDayOfMonth(rem, base);
+    let guard = 0;
+    while (candidate.getTime() <= nowMs && guard < 400) {
+      guard += 1;
+      if (repeat === 'daily') {
+        candidate.setDate(candidate.getDate() + 1);
+      } else if (repeat === 'weekly') {
+        candidate.setDate(candidate.getDate() + 7);
+      } else if (repeat === 'monthly') {
+        const targetYear = candidate.getFullYear();
+        const targetMonth = candidate.getMonth() + 1;
+        const nextY = targetYear + Math.floor(targetMonth / 12);
+        const nextM = targetMonth % 12;
+        const lastDay = new Date(nextY, nextM + 1, 0).getDate();
+        candidate.setFullYear(nextY, nextM, Math.min(anchorDay, lastDay));
+      } else {
+        return null;
+      }
+    }
+    return candidate.getTime() > nowMs ? candidate : null;
+  };
+
+  const rawScheduledDate = parseScheduledDate(note.reminder);
+  const rawMsUntil = rawScheduledDate ? rawScheduledDate.getTime() - Date.now() : null;
+  const isSnoozedRepeating =
+    repeat !== 'none' &&
+    Boolean(note.reminder.baseDate || note.reminder.baseTime) &&
+    (note.reminder.baseDate !== note.reminder.date ||
+      (note.reminder.baseTime ?? note.reminder.time) !== note.reminder.time);
+
+  // 반복 알림의 회차가 이미 지난 경우 다음 유효 미래 회차를 계산해 기존 예약을 성급히 지우지 않고 재등록
+  const futureRepeatDate =
+    repeat !== 'none' && (rawMsUntil === null || rawMsUntil <= 0 || isSnoozedRepeating)
+      ? resolveNextFutureAnchor(note.reminder, Date.now())
+      : rawScheduledDate;
+  const scheduledDate =
+    rawScheduledDate && rawMsUntil !== null && rawMsUntil > 0
+      ? rawScheduledDate
+      : futureRepeatDate;
   const msUntil = scheduledDate ? scheduledDate.getTime() - Date.now() : null;
   const repeatCoverage = getReminderRepeatCoverageMessage(repeat, msUntil, isNativeOs);
 
   if (!scheduledDate || (msUntil !== null && msUntil <= 0)) {
+    await cancelPrevIds();
     await saveScheduledIdMap();
     return recordResult({
       status: 'in_app_only',
@@ -622,11 +709,39 @@ export async function syncNoteReminderScheduleWithStatus(
 
     const triggerTypes = Notif.SchedulableTriggerInputTypes || {};
     const copy = buildReminderNotificationCopy(note, options?.isProtected);
-    const effectiveMsUntil = scheduledDate.getTime() - Date.now();
-    const hour = scheduledDate.getHours();
-    const minute = scheduledDate.getMinutes();
+    const repeatBaseDate = (repeat !== 'none' && futureRepeatDate) ? futureRepeatDate : scheduledDate;
+    const effectiveMsUntil = repeatBaseDate.getTime() - Date.now();
+    const hour = repeatBaseDate.getHours();
+    const minute = repeatBaseDate.getMinutes();
 
     const scheduledIds: string[] = [];
+
+    // 미룬 반복 알림이면 미룬 시각에는 1회성 DATE 알림을 추가 예약하고, 반복 트리거는 원래 기준 시각(baseDate/baseTime) 유지
+    if (isSnoozedRepeating && rawScheduledDate && rawMsUntil !== null && rawMsUntil > 0) {
+      try {
+        const snoozeId: string = await Notif.scheduleNotificationAsync({
+          content: {
+            title: copy.title,
+            body: copy.body,
+            sound: 'default',
+            data: {
+              noteId: note.id,
+              reminderDate: note.reminder.date,
+              reminderTime: note.reminder.time || '09:00',
+              isSnoozeOneShot: true,
+            },
+          },
+          trigger: {
+            type: triggerTypes.DATE || 'date',
+            date: rawScheduledDate,
+            channelId: REMINDER_NOTIFICATION_CHANNEL_ID,
+          },
+        });
+        if (snoozeId) scheduledIds.push(snoozeId);
+      } catch {
+        // continue scheduling the repeating anchor below
+      }
+    }
 
     if (repeat === 'daily' && effectiveMsUntil <= 24 * 60 * 60 * 1000) {
       const notifId: string = await Notif.scheduleNotificationAsync({
@@ -636,8 +751,8 @@ export async function syncNoteReminderScheduleWithStatus(
           sound: 'default',
           data: {
             noteId: note.id,
-            reminderDate: note.reminder.date,
-            reminderTime: note.reminder.time || '09:00',
+            reminderDate: note.reminder.baseDate || note.reminder.date,
+            reminderTime: note.reminder.baseTime || note.reminder.time || '09:00',
           },
         },
         trigger: {
@@ -656,14 +771,14 @@ export async function syncNoteReminderScheduleWithStatus(
           sound: 'default',
           data: {
             noteId: note.id,
-            reminderDate: note.reminder.date,
-            reminderTime: note.reminder.time || '09:00',
+            reminderDate: note.reminder.baseDate || note.reminder.date,
+            reminderTime: note.reminder.baseTime || note.reminder.time || '09:00',
           },
         },
         trigger: {
           type: triggerTypes.WEEKLY || 'weekly',
           channelId: REMINDER_NOTIFICATION_CHANNEL_ID,
-          weekday: scheduledDate.getDay() + 1,
+          weekday: repeatBaseDate.getDay() + 1,
           hour,
           minute,
         },
@@ -679,8 +794,12 @@ export async function syncNoteReminderScheduleWithStatus(
           ? FUTURE_WEEKLY_PRE_SCHEDULE_COUNT
           : 1;
       const occurrences = computeRepeatingDatesForPreSchedule(
-        note.reminder,
-        scheduledDate,
+        {
+          ...note.reminder,
+          date: note.reminder.baseDate || note.reminder.date,
+          time: note.reminder.baseTime ?? note.reminder.time,
+        },
+        repeatBaseDate,
         preScheduleCount
       );
       for (let idx = 0; idx < occurrences.length; idx++) {
@@ -717,6 +836,29 @@ export async function syncNoteReminderScheduleWithStatus(
     }
 
     if (scheduledIds.length > 0) {
+      if ((noteScheduleGenerationMap.get(note.id) || 0) !== myGen) {
+        if (Notif && typeof Notif.cancelScheduledNotificationAsync === 'function') {
+          for (const staleId of scheduledIds) {
+            try {
+              await Notif.cancelScheduledNotificationAsync(staleId);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return {
+          status: 'in_app_only',
+          statusLabel: '앱 내 표시',
+          detailMessage: '최신 알림 설정으로 대체되었습니다.',
+          notificationId: null,
+          scheduledNotificationIds: [],
+          scheduledCount: 0,
+          repeatCoverageMessage: repeatCoverage,
+          nextTriggerAt: triggerInfo.timestamp,
+          nextTriggerLabel: triggerInfo.label,
+        };
+      }
+      await cancelPrevIds();
       scheduledIdMemoryCache.set(note.id, scheduledIds);
       await saveScheduledIdMap();
       return recordResult({

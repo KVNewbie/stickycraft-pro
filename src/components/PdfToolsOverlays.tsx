@@ -137,6 +137,13 @@ export const PdfCommandPaletteModal: React.FC<PdfCommandPaletteModalProps> = Rea
     useEffect(() => {
       if (!visible || Platform.OS !== 'web' || typeof window === 'undefined') return;
       const onKeyDown = (e: KeyboardEvent) => {
+        if ((e as any).isComposing || (e as any).keyCode === 229) return;
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+          return;
+        }
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           setSelectedIdx((prev) => (filtered.length > 0 ? (prev + 1) % filtered.length : 0));
@@ -1831,9 +1838,17 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
       message: string;
     } | null>(null);
     const cancelRef = React.useRef<boolean>(false);
+    const activeJobIdRef = React.useRef<number>(0);
     const platformSupport = useMemo(() => (visible ? getOcrPlatformSupportStatus() : null), [visible]);
 
-    useWebEscapeKey(visible, onClose);
+    const handleRequestClose = React.useCallback(() => {
+      cancelRef.current = true;
+      activeJobIdRef.current += 1;
+      setIsRunning(false);
+      onClose();
+    }, [onClose]);
+
+    useWebEscapeKey(visible, handleRequestClose);
 
     useEffect(() => {
       if (visible) {
@@ -1843,6 +1858,10 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
         setOcrFeedback(null);
         setIsRunning(false);
         cancelRef.current = false;
+      } else {
+        cancelRef.current = true;
+        activeJobIdRef.current += 1;
+        setIsRunning(false);
       }
     }, [visible, pages.length]);
 
@@ -1857,7 +1876,14 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
         });
         return;
       }
-      await copyTextToClipboard(tbl.csv);
+      const copied = await copyTextToClipboard(tbl.csv);
+      if (!copied) {
+        setOcrFeedback({
+          kind: 'error',
+          message: `⚠️ 클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 다시 시도해 주세요. (P.${currentPage}, ${tbl.rows.length}개 행 CSV 준비됨)`,
+        });
+        return;
+      }
       onCopyTableCsv?.(tbl.csv, tbl.rows.length);
       setOcrFeedback({
         kind: 'info',
@@ -1876,6 +1902,7 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
 
     const handleRunOcr = async (overrideTargetPages?: number[]) => {
       if (isRunning) return;
+      const myJobId = ++activeJobIdRef.current;
       cancelRef.current = false;
       setOcrFeedback(null);
       setFailedPageNumbers([]);
@@ -1900,10 +1927,15 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
             enhanceLevel: 65,
           },
           onProgress: (done, total, currentPageNumber) => {
+            if (activeJobIdRef.current !== myJobId || cancelRef.current) return false;
             setProgress({ done, total, currentPageNumber });
-            return !cancelRef.current;
+            return true;
           },
         });
+
+        if (activeJobIdRef.current !== myJobId || cancelRef.current) {
+          return;
+        }
 
         if (res.failedPageNumbers.length > 0) {
           setFailedPageNumbers(res.failedPageNumbers);
@@ -1941,7 +1973,16 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
         }
 
         let glossaryReplacements = 0;
+        const processedPageSet = new Set(
+          res.pageResults
+            .filter((r) => !r.skippedReason || r.words.length > 0)
+            .map((r) => r.pageNumber)
+        );
         const postProcessedPages = res.updatedPages.map((pg) => {
+          // 선택하지 않았거나 건너뛴 쪽의 기존 머리말/본문/스팬은 절대 변경하지 않음
+          if (!processedPageSet.has(pg.pageNumber)) {
+            return pg;
+          }
           let nextSpans = pg.textItems;
           if (multiColumnReorder && Array.isArray(nextSpans) && nextSpans.length > 0) {
             nextSpans = reorderMultiColumnOcrSpans(nextSpans);
@@ -1971,6 +2012,9 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
           };
         });
 
+        if (activeJobIdRef.current !== myJobId || cancelRef.current) {
+          return;
+        }
         onApplyOcrPages(postProcessedPages, {
           language,
           totalRecognizedWords: res.totalRecognizedWords,
@@ -1987,9 +2031,10 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
             message: `일부 페이지는 적용되었으나 P.${res.failedPageNumbers.join(', ')} 인식에 실패했습니다. 아래 버튼으로 실패 페이지만 재시도할 수 있습니다.`,
           });
         } else {
-          onClose();
+          handleRequestClose();
         }
       } catch (err) {
+        if (activeJobIdRef.current !== myJobId || cancelRef.current) return;
         setOcrFeedback({
           kind: 'error',
           message:
@@ -1998,17 +2043,19 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
               : 'OCR 실행 중 예기치 않은 오류가 발생했습니다. 다시 시도해 주세요.',
         });
       } finally {
-        setIsRunning(false);
+        if (activeJobIdRef.current === myJobId) {
+          setIsRunning(false);
+        }
       }
     };
 
     return (
-      <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <Modal visible={visible} transparent animationType="fade" onRequestClose={handleRequestClose}>
         <View style={styles.backdrop}>
           <TouchableOpacity
             style={StyleSheet.absoluteFill}
             activeOpacity={1}
-            onPress={onClose}
+            onPress={handleRequestClose}
             accessible={false}
           />
           <View
@@ -2024,7 +2071,7 @@ export const PdfOcrModal: React.FC<PdfOcrModalProps> = React.memo(
                 <Text style={styles.modalTitle}>한국어 · 영어 스캔 & OCR 텍스트 인식</Text>
               </View>
               <TouchableOpacity
-                onPress={onClose}
+                onPress={handleRequestClose}
                 style={styles.iconCloseBtn}
                 accessibilityRole="button"
                 accessibilityLabel="OCR 인식 창 닫기"

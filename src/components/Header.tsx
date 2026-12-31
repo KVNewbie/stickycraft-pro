@@ -36,6 +36,7 @@ import { Board, ViewMode } from '../types/note';
 import { UI_MESSAGES } from '../constants/uiMessages';
 import { consumeSearchFocusRestore } from '../utils/searchFocus';
 import { useWebEscapeKey } from '../utils/useWebEscapeKey';
+import { isOnboardingSampleNote } from '../utils/unifiedSearch';
 
 const BOARD_ICONS: Record<string, any> = {
   Layers,
@@ -92,11 +93,34 @@ export const Header: React.FC<HeaderProps> = ({ onOpenBackupModal }) => {
   const [selectedBoardIcon, setSelectedBoardIcon] = useState<string>('Folder');
   const [deletingBoard, setDeletingBoard] = useState<Board | null>(null);
   const [deleteTargetBoardId, setDeleteTargetBoardId] = useState<string>('all');
+  const [isBoardSearchOpen, setIsBoardSearchOpen] = useState(false);
+  const [boardSearchText, setBoardSearchText] = useState('');
+
+  const trimmedBoardSearch = boardSearchText.trim().toLowerCase();
+  const matchedBoardsByQuery = trimmedBoardSearch
+    ? boards.filter((b) => b.name.toLowerCase().includes(trimmedBoardSearch))
+    : boards;
+  const filteredBoards = trimmedBoardSearch
+    ? boards.filter(
+        (b) => b.id === activeBoardId || b.name.toLowerCase().includes(trimmedBoardSearch)
+      )
+    : boards;
+  const hasNoBoardSearchMatches = Boolean(trimmedBoardSearch) && matchedBoardsByQuery.length === 0;
 
   useWebEscapeKey(isAddBoardModalOpen && !deletingBoard, () => setIsAddBoardModalOpen(false));
   useWebEscapeKey(Boolean(deletingBoard), () => setDeletingBoard(null), { priority: 20 });
+  useWebEscapeKey(
+    isBoardSearchOpen && !isAddBoardModalOpen && !deletingBoard,
+    () => {
+      setBoardSearchText('');
+      setIsBoardSearchOpen(false);
+    },
+    { priority: 15 }
+  );
 
-  const activeNotes = notes.filter((n) => !n.isDeleted && !n.isArchived);
+  const activeNotes = notes.filter(
+    (n) => !n.isDeleted && !n.isArchived && !isOnboardingSampleNote(n)
+  );
   const deletedCount = notes.filter((n) => n.isDeleted).length;
   const activeBoard = boards.find((b) => b.id === activeBoardId) || boards[0];
 
@@ -314,13 +338,76 @@ export const Header: React.FC<HeaderProps> = ({ onOpenBackupModal }) => {
 
       {/* 보드(분류) 탐색 탭 바 — 어떤 메모를 볼지 선택 */}
       <View style={styles.boardTabBar}>
+        {isBoardSearchOpen && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 12,
+              paddingTop: 4,
+              paddingBottom: 6,
+            }}
+          >
+            <Search size={13} color="#64748B" />
+            <TextInput
+              style={{
+                flex: 1,
+                backgroundColor: '#F8FAFC',
+                borderWidth: 1,
+                borderColor: '#CBD5E1',
+                borderRadius: 8,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                fontSize: 12,
+                color: '#0F172A',
+              }}
+              placeholder="보드 이름으로 찾기..."
+              placeholderTextColor="#64748B"
+              value={boardSearchText}
+              onChangeText={setBoardSearchText}
+              autoFocus
+              accessibilityLabel="보드 이름으로 검색"
+            />
+            <TouchableOpacity
+              onPress={() => {
+                setBoardSearchText('');
+                setIsBoardSearchOpen(false);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="보드 검색 닫기"
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            >
+              <X size={14} color="#64748B" />
+            </TouchableOpacity>
+          </View>
+        )}
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.boardTabsScroll}
         >
           <Text style={styles.sectionMiniLabel}>보드</Text>
-          {boards.map((b) => {
+          {boards.length >= 5 && !isBoardSearchOpen && (
+            <TouchableOpacity
+              onPress={() => setIsBoardSearchOpen(true)}
+              accessibilityRole="button"
+              accessibilityLabel="보드 이름으로 검색 열기"
+              style={{
+                padding: 5,
+                borderRadius: 7,
+                backgroundColor: '#F1F5F9',
+              }}
+            >
+              <Search size={12} color="#475569" />
+            </TouchableOpacity>
+          )}
+          {hasNoBoardSearchMatches && (
+            <Text style={{ fontSize: 11, fontWeight: '700', color: '#B45309', alignSelf: 'center', marginRight: 4 }}>
+              일치하는 보드 없음 (현재 보드 유지)
+            </Text>
+          )}
+          {filteredBoards.map((b) => {
             const isActive = activeBoardId === b.id;
             const IconComponent = BOARD_ICONS[b.icon] || Folder;
             const boardCount = getBoardNoteCount(b.id);
@@ -725,7 +812,7 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: -3,
     right: -3,
-    backgroundColor: '#EF4444',
+    backgroundColor: '#B91C1C',
     borderRadius: 9,
     minWidth: 16,
     height: 16,
@@ -739,9 +826,9 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   iconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     backgroundColor: '#F8FAFC',
     alignItems: 'center',
     justifyContent: 'center',

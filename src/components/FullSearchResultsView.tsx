@@ -30,7 +30,7 @@ import {
 import { BatchNoteUndoSnapshot, SearchResultCategory, useNoteStore } from '../store/useNoteStore';
 import { NOTE_COLORS } from '../constants/colors';
 import { UI_MESSAGES } from '../constants/uiMessages';
-import { SmartBoardQuery } from '../types/note';
+import { NoteColorId, SmartBoardQuery } from '../types/note';
 import {
   buildUnifiedSearchMatches,
   countMatchesByCategory,
@@ -80,7 +80,14 @@ function describeSmartBoardDraft(
     const bName = boards.find((b) => b.id === q.boardId)?.name || q.boardId;
     parts.push(`보드: ${bName}`);
   }
+  if (q.color) {
+    const cLabel = NOTE_COLORS[q.color]?.name || q.color;
+    parts.push(`색상: ${cLabel}`);
+  }
   if (q.tags && q.tags.length > 0) parts.push(`태그: #${q.tags.join(' #')}`);
+  if (q.onlyPinned) parts.push('고정 메모');
+  if (q.onlyHasImages) parts.push('사진 포함');
+  if (q.onlyChecklist) parts.push('체크리스트');
   if (q.includeArchived) parts.push('보관함 포함');
   if (q.hasUncompletedChecklist) parts.push('미완료 할 일');
   if (q.onlyWithExcerpts) parts.push('발췌 포함');
@@ -110,6 +117,7 @@ export const FullSearchResultsView: React.FC = () => {
   const activeSmartBoardId = useNoteStore((s) => s.activeSmartBoardId);
   const setActiveSmartBoardId = useNoteStore((s) => s.setActiveSmartBoardId);
   const saveSmartBoard = useNoteStore((s) => s.saveSmartBoard);
+  const updateSmartBoard = useNoteStore((s) => s.updateSmartBoard);
   const deleteSmartBoard = useNoteStore((s) => s.deleteSmartBoard);
   const setSearchQuery = useNoteStore((s) => s.setSearchQuery);
   const setSearchCategoryFilter = useNoteStore((s) => s.setSearchCategoryFilter);
@@ -140,6 +148,10 @@ export const FullSearchResultsView: React.FC = () => {
   const [draftSbQueryText, setDraftSbQueryText] = useState('');
   const [draftSbBoardId, setDraftSbBoardId] = useState<string>('all');
   const [draftSbTagsInput, setDraftSbTagsInput] = useState('');
+  const [draftSbColor, setDraftSbColor] = useState<NoteColorId | undefined>(undefined);
+  const [draftSbOnlyPinned, setDraftSbOnlyPinned] = useState(false);
+  const [draftSbOnlyImages, setDraftSbOnlyImages] = useState(false);
+  const [draftSbOnlyChecklist, setDraftSbOnlyChecklist] = useState(false);
   const [draftSbIncludeArchived, setDraftSbIncludeArchived] = useState(false);
   const [draftSbUncompletedChecklist, setDraftSbUncompletedChecklist] = useState(false);
   const [draftSbOnlyExcerpts, setDraftSbOnlyExcerpts] = useState(false);
@@ -196,7 +208,11 @@ export const FullSearchResultsView: React.FC = () => {
     return {
       ...(draftSbQueryText.trim() ? { searchQuery: draftSbQueryText.trim() } : {}),
       ...(draftSbBoardId !== 'all' ? { boardId: draftSbBoardId } : {}),
+      ...(draftSbColor ? { color: draftSbColor } : {}),
       ...(parsedTags.length > 0 ? { tags: parsedTags } : {}),
+      ...(draftSbOnlyPinned ? { onlyPinned: true } : {}),
+      ...(draftSbOnlyImages ? { onlyHasImages: true } : {}),
+      ...(draftSbOnlyChecklist ? { onlyChecklist: true } : {}),
       ...(draftSbIncludeArchived ? { includeArchived: true } : {}),
       ...(draftSbUncompletedChecklist ? { hasUncompletedChecklist: true } : {}),
       ...(draftSbOnlyExcerpts ? { onlyWithExcerpts: true } : {}),
@@ -209,7 +225,11 @@ export const FullSearchResultsView: React.FC = () => {
   }, [
     draftSbQueryText,
     draftSbBoardId,
+    draftSbColor,
     draftSbTagsInput,
+    draftSbOnlyPinned,
+    draftSbOnlyImages,
+    draftSbOnlyChecklist,
     draftSbIncludeArchived,
     draftSbUncompletedChecklist,
     draftSbOnlyExcerpts,
@@ -231,7 +251,11 @@ export const FullSearchResultsView: React.FC = () => {
     setDraftSbName(trimmed ? `🔍 ${trimmed}` : '');
     setDraftSbQueryText(trimmed);
     setDraftSbBoardId(scopeToCurrentBoard && activeBoardId !== 'all' ? activeBoardId : 'all');
+    setDraftSbColor(filters.selectedColor || undefined);
     setDraftSbTagsInput(filters.selectedTag || '');
+    setDraftSbOnlyPinned(Boolean(filters.onlyPinned));
+    setDraftSbOnlyImages(Boolean(filters.onlyHasImages));
+    setDraftSbOnlyChecklist(Boolean(filters.onlyChecklist));
     setDraftSbIncludeArchived(includeArchivedInSearch);
     setDraftSbUncompletedChecklist(false);
     setDraftSbOnlyExcerpts(false);
@@ -248,7 +272,11 @@ export const FullSearchResultsView: React.FC = () => {
     setDraftSbName(sb.name);
     setDraftSbQueryText(sb.query.searchQuery || '');
     setDraftSbBoardId(sb.query.boardId || 'all');
+    setDraftSbColor(sb.query.color || undefined);
     setDraftSbTagsInput((sb.query.tags || []).join(', '));
+    setDraftSbOnlyPinned(Boolean(sb.query.onlyPinned));
+    setDraftSbOnlyImages(Boolean(sb.query.onlyHasImages));
+    setDraftSbOnlyChecklist(Boolean(sb.query.onlyChecklist));
     setDraftSbIncludeArchived(Boolean(sb.query.includeArchived));
     setDraftSbUncompletedChecklist(Boolean(sb.query.hasUncompletedChecklist));
     setDraftSbOnlyExcerpts(Boolean(sb.query.onlyWithExcerpts));
@@ -264,9 +292,10 @@ export const FullSearchResultsView: React.FC = () => {
     const finalName = draftSbName.trim() || (draftSbQueryText.trim() ? `🔍 ${draftSbQueryText.trim()}` : '새 저장한 검색');
     const summaryDesc = describeSmartBoardDraft(draftSmartBoardQuery, boards);
     if (editingSmartBoardId) {
-      deleteSmartBoard(editingSmartBoardId);
+      updateSmartBoard(editingSmartBoardId, finalName, draftSmartBoardQuery, summaryDesc);
+    } else {
+      saveSmartBoard(finalName, draftSmartBoardQuery, summaryDesc);
     }
-    saveSmartBoard(finalName, draftSmartBoardQuery, summaryDesc);
     setIsSavedSearchFormOpen(false);
     setEditingSmartBoardId(null);
   };
@@ -274,53 +303,71 @@ export const FullSearchResultsView: React.FC = () => {
   const allMatches = useMemo(() => {
     const effectiveBoardId =
       scopeToCurrentBoard && activeBoardId !== 'all' ? activeBoardId : 'all';
+    const matchesFacetFilters = (m: IndexedSearchMatch): boolean => {
+      const n = m.note;
+      if (filters.selectedTag && (!n.tags || !n.tags.includes(filters.selectedTag))) return false;
+      if (filters.selectedColor && n.color !== filters.selectedColor) return false;
+      if (filters.onlyPinned && !n.isPinned) return false;
+      if (filters.onlyHasImages && (!n.images || n.images.length === 0)) return false;
+      if (filters.onlyChecklist && (!n.checklist || n.checklist.length === 0)) return false;
+      return true;
+    };
+    const effectiveIncludeArchived =
+      includeArchivedInSearch || Boolean(activeSmartBoard?.query.includeArchived);
     if (filters.searchQuery.trim()) {
       return buildUnifiedSearchMatches(notes, filters.searchQuery, {
         boardId: effectiveBoardId,
-        includeArchived: includeArchivedInSearch,
+        includeArchived: effectiveIncludeArchived,
         includeOnboardingSamples: !hideOnboardingSamples,
         smartBoardQuery: activeSmartBoard?.query || null,
-      });
+      }).filter(matchesFacetFilters);
     }
     if (activeSmartBoard) {
       const matchedNotes = filterNotesBySmartBoard(notes, activeSmartBoard).filter(
         (n) =>
-          (includeArchivedInSearch || !n.isArchived) &&
+          (effectiveIncludeArchived || !n.isArchived) &&
           (!hideOnboardingSamples || !isOnboardingSampleNote(n)) &&
           (effectiveBoardId === 'all' || n.boardId === effectiveBoardId)
       );
-      return matchedNotes.map((n): IndexedSearchMatch => {
-        const primary = getPrimaryPdfSourceLink(n);
-        const isPdf =
-          n.noteType === 'pdf' ||
-          Boolean(n.pdfPages && n.pdfPages.length > 0) ||
-          Boolean(n.pdfName);
-        const effLock = getEffectiveLockState(notes, n);
-        return {
-          key: `smart_${activeSmartBoard.id}_${n.id}`,
-          note: n,
-          category: primary ? 'excerpt' : isPdf ? 'pdf_text' : 'memo',
-          field: 'title',
-          matchLocationLabel: primary ? '발췌' : isPdf ? 'PDF' : '본문',
-          isOnboardingSample: isOnboardingSampleNote(n),
-          documentName: effLock.isProtected ? '비밀번호로 보호된 메모' : getNoteDisplayTitle(n),
-          snippet:
-            effLock.isProtected
-              ? effLock.reason === 'source_pdf'
-                ? '🔒 잠긴 PDF에서 발췌된 메모'
-                : '🔒 비밀번호로 보호된 메모'
-              : (n.content || activeSmartBoard.description || '').slice(0, 110),
-          pageNumber: isPdf ? n.lastReadPage || 1 : primary?.fallbackPageNumber,
-          isLocked: Boolean(effLock.isProtected),
-          sourceLink: primary,
-          score: 800,
-        };
-      });
+      return matchedNotes
+        .map((n): IndexedSearchMatch => {
+          const primary = getPrimaryPdfSourceLink(n);
+          const isPdf =
+            n.noteType === 'pdf' ||
+            Boolean(n.pdfPages && n.pdfPages.length > 0) ||
+            Boolean(n.pdfName);
+          const effLock = getEffectiveLockState(notes, n);
+          return {
+            key: `smart_${activeSmartBoard.id}_${n.id}`,
+            note: n,
+            category: primary ? 'excerpt' : isPdf ? 'pdf_text' : 'memo',
+            field: 'title',
+            matchLocationLabel: primary ? '발췌' : isPdf ? 'PDF' : '본문',
+            isOnboardingSample: isOnboardingSampleNote(n),
+            documentName: effLock.isProtected ? '비밀번호로 보호된 메모' : getNoteDisplayTitle(n),
+            snippet:
+              effLock.isProtected
+                ? effLock.reason === 'source_pdf'
+                  ? '🔒 잠긴 PDF에서 발췌된 메모'
+                  : '🔒 비밀번호로 보호된 메모'
+                : (n.content || activeSmartBoard.description || '').slice(0, 110),
+            pageNumber: isPdf ? n.lastReadPage || 1 : primary?.fallbackPageNumber,
+            isLocked: Boolean(effLock.isProtected),
+            sourceLink: primary,
+            score: 800,
+          };
+        })
+        .filter(matchesFacetFilters);
     }
     return [];
   }, [
     notes,
     filters.searchQuery,
+    filters.selectedTag,
+    filters.selectedColor,
+    filters.onlyPinned,
+    filters.onlyHasImages,
+    filters.onlyChecklist,
     scopeToCurrentBoard,
     activeBoardId,
     includeArchivedInSearch,
@@ -334,6 +381,17 @@ export const FullSearchResultsView: React.FC = () => {
     if (searchCategoryFilter === 'all') return allMatches;
     return allMatches.filter((m) => m.category === searchCategoryFilter);
   }, [allMatches, searchCategoryFilter]);
+
+  const uniqueDocCount = useMemo(
+    () => new Set(visibleMatches.map((m) => m.note.id)).size,
+    [visibleMatches]
+  );
+
+  const boardNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const b of boards) map[b.id] = b.name;
+    return map;
+  }, [boards]);
 
   const closeFullSearch = useCallback(() => {
     markSearchFocusRestore();
@@ -423,6 +481,20 @@ export const FullSearchResultsView: React.FC = () => {
     const locationBadge = item.matchLocationLabel || detail?.matchLocation;
     const resolvedSnippet = item.snippet || detail?.snippet || '';
     const segments = splitHighlightSegments(resolvedSnippet, filters.searchQuery);
+    const boardName =
+      item.note.boardId && item.note.boardId !== 'all'
+        ? boardNameMap[item.note.boardId] || undefined
+        : undefined;
+    const updatedDateLabel = (() => {
+      const ts = item.note.updatedAt || item.note.createdAt;
+      if (!ts || !Number.isFinite(ts)) return '';
+      const d = new Date(ts);
+      if (Number.isNaN(d.getTime())) return '';
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    })();
 
     return (
       <View style={styles.resultCard}>
@@ -491,6 +563,24 @@ export const FullSearchResultsView: React.FC = () => {
                 )
               )}
             </Text>
+
+            {(boardName || updatedDateLabel) && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 1 }}>
+                {boardName && (
+                  <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#475569' }}>
+                    보드: {boardName}
+                  </Text>
+                )}
+                {boardName && updatedDateLabel && (
+                  <Text style={{ fontSize: 10.5, color: '#94A3B8' }}>·</Text>
+                )}
+                {updatedDateLabel ? (
+                  <Text style={{ fontSize: 10.5, fontWeight: '600', color: '#64748B' }}>
+                    수정 {updatedDateLabel}
+                  </Text>
+                ) : null}
+              </View>
+            )}
           </TouchableOpacity>
 
           {/* 발췌 항목: 원문 연결 상태 및 바로가기 (중첩 button 방지) */}
@@ -570,7 +660,9 @@ export const FullSearchResultsView: React.FC = () => {
           <TextInput
             style={styles.searchInput}
             placeholder="메모, PDF 본문, 발췌, 주석 통합 검색..."
-            placeholderTextColor="#94A3B8"
+            placeholderTextColor="#64748B"
+            accessibilityLabel="통합 검색어 입력"
+            autoFocus
             value={filters.searchQuery}
             onChangeText={(txt) => {
               setSearchQuery(txt);
@@ -730,6 +822,11 @@ export const FullSearchResultsView: React.FC = () => {
           const hasRemovableCondition =
             Boolean(activeSmartBoard) ||
             Boolean(trimmedQuery) ||
+            Boolean(filters.selectedColor) ||
+            Boolean(filters.selectedTag) ||
+            Boolean(filters.onlyPinned) ||
+            Boolean(filters.onlyHasImages) ||
+            Boolean(filters.onlyChecklist) ||
             (scopeToCurrentBoard && activeBoardId !== 'all') ||
             includeArchivedInSearch ||
             Boolean(activeCategoryLabel);
@@ -782,6 +879,12 @@ export const FullSearchResultsView: React.FC = () => {
                         { backgroundColor: '#EEF2FF', borderColor: '#A5B4FC' },
                       ]}
                       onPress={() => {
+                        if (
+                          activeSmartBoard.query.searchQuery &&
+                          filters.searchQuery.trim() === activeSmartBoard.query.searchQuery.trim()
+                        ) {
+                          setSearchQuery('');
+                        }
                         setActiveSmartBoardId(null);
                         setSearchScrollOffset(0);
                       }}
@@ -793,6 +896,21 @@ export const FullSearchResultsView: React.FC = () => {
                       </Text>
                       <X size={11} color="#4338CA" />
                     </TouchableOpacity>
+                  )}
+                  {activeSmartBoard?.query.color && !filters.selectedColor && (
+                    <View
+                      style={[
+                        styles.scopePill,
+                        {
+                          backgroundColor: NOTE_COLORS[activeSmartBoard.query.color]?.bg || '#FEF9C3',
+                          borderColor: NOTE_COLORS[activeSmartBoard.query.color]?.cardBorder || '#FDE047',
+                        },
+                      ]}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#0F172A' }}>
+                        저장 색상: {NOTE_COLORS[activeSmartBoard.query.color]?.name || activeSmartBoard.query.color}
+                      </Text>
+                    </View>
                   )}
                   {Boolean(trimmedQuery) && (
                     <TouchableOpacity
@@ -861,6 +979,45 @@ export const FullSearchResultsView: React.FC = () => {
                       <X size={11} color="#6D28D9" />
                     </TouchableOpacity>
                   )}
+                  {Boolean(filters.selectedColor) && (
+                    <View
+                      style={[
+                        styles.scopePill,
+                        { backgroundColor: '#FEF9C3', borderColor: '#FDE047' },
+                      ]}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#854D0E' }}>
+                        색상: {NOTE_COLORS[filters.selectedColor!]?.name || filters.selectedColor}
+                      </Text>
+                    </View>
+                  )}
+                  {Boolean(filters.selectedTag) && (
+                    <View
+                      style={[
+                        styles.scopePill,
+                        { backgroundColor: '#E0F2FE', borderColor: '#7DD3FC' },
+                      ]}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#0369A1' }}>
+                        태그: #{filters.selectedTag}
+                      </Text>
+                    </View>
+                  )}
+                  {Boolean(filters.onlyPinned) && (
+                    <View style={styles.scopePill}>
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>고정 메모</Text>
+                    </View>
+                  )}
+                  {Boolean(filters.onlyHasImages) && (
+                    <View style={styles.scopePill}>
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>사진 포함</Text>
+                    </View>
+                  )}
+                  {Boolean(filters.onlyChecklist) && (
+                    <View style={styles.scopePill}>
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>체크리스트</Text>
+                    </View>
+                  )}
                   <TouchableOpacity
                     style={[
                       styles.scopePill,
@@ -898,10 +1055,21 @@ export const FullSearchResultsView: React.FC = () => {
                 <TouchableOpacity
                   style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
                   onPress={() => {
-                    setActiveSmartBoardId(isActive ? null : sb.id);
-                    if (!isActive && sb.query.searchQuery) {
-                      setSearchQuery(sb.query.searchQuery);
+                    if (isActive) {
+                      setActiveSmartBoardId(null);
+                      if (
+                        sb.query.searchQuery &&
+                        filters.searchQuery.trim() === sb.query.searchQuery.trim()
+                      ) {
+                        setSearchQuery('');
+                      }
+                    } else {
+                      setActiveSmartBoardId(sb.id);
+                      setSearchQuery(sb.query.searchQuery || '');
+                      setIncludeArchivedInSearch(Boolean(sb.query.includeArchived));
+                      setSearchCategoryFilter('all');
                     }
+                    setSearchScrollOffset(0);
                   }}
                   onLongPress={() => {
                     if (!sb.isBuiltIn) deleteSmartBoard(sb.id);
@@ -994,8 +1162,44 @@ export const FullSearchResultsView: React.FC = () => {
               })}
             </ScrollView>
 
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 5, alignItems: 'center' }}>
+              <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#64748B' }}>색상:</Text>
+              <TouchableOpacity
+                style={[styles.scopePill, !draftSbColor && styles.scopePillActive]}
+                onPress={() => setDraftSbColor(undefined)}
+              >
+                <Text style={[styles.scopePillText, !draftSbColor && styles.scopePillTextActive]}>
+                  전체
+                </Text>
+              </TouchableOpacity>
+              {(Object.keys(NOTE_COLORS) as NoteColorId[]).map((cKey) => {
+                const active = draftSbColor === cKey;
+                const cfg = NOTE_COLORS[cKey];
+                return (
+                  <TouchableOpacity
+                    key={`sb_c_${cKey}`}
+                    style={[
+                      styles.scopePill,
+                      { backgroundColor: cfg.bg, borderColor: active ? '#1D4ED8' : cfg.cardBorder },
+                    ]}
+                    onPress={() => setDraftSbColor(active ? undefined : cKey)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={`저장한 검색 색상 ${cfg.name}`}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: active ? '800' : '600', color: '#0F172A' }}>
+                      {active ? '✓ ' : ''}{cfg.name}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
               {[
+                { label: '고정 메모', val: draftSbOnlyPinned, set: setDraftSbOnlyPinned },
+                { label: '사진 포함', val: draftSbOnlyImages, set: setDraftSbOnlyImages },
+                { label: '체크리스트', val: draftSbOnlyChecklist, set: setDraftSbOnlyChecklist },
                 { label: '보관함 포함', val: draftSbIncludeArchived, set: setDraftSbIncludeArchived },
                 { label: '미완료 할 일', val: draftSbUncompletedChecklist, set: setDraftSbUncompletedChecklist },
                 { label: '발췌 포함', val: draftSbOnlyExcerpts, set: setDraftSbOnlyExcerpts },
@@ -1249,6 +1453,35 @@ export const FullSearchResultsView: React.FC = () => {
                         선택 정리 ({selectedInboxIds.length})
                       </Text>
                     </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.scopePill,
+                        {
+                          backgroundColor: '#059669',
+                          borderColor: '#059669',
+                          opacity: selectedInboxIds.length === 0 ? 0.5 : 1,
+                        },
+                      ]}
+                      disabled={selectedInboxIds.length === 0}
+                      onPress={() => {
+                        const snapshots = batchUpdateNotes(selectedInboxIds, {
+                          isInbox: false,
+                        });
+                        setInboxFeedback({
+                          message: `${selectedInboxIds.length}개 수집 메모를 현재 보드·태그 그대로 정리 완료 처리했습니다.`,
+                          undoSnapshots: snapshots,
+                        });
+                        setSelectedInboxIds([]);
+                        setInboxTagInput('');
+                      }}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: selectedInboxIds.length === 0 }}
+                      accessibilityLabel="선택한 빠른 수집함 메모를 보드 변경 없이 정리 완료 처리"
+                    >
+                      <Text style={[styles.scopePillText, { color: '#FFFFFF', fontWeight: '800' }]}>
+                        정리 완료 ({selectedInboxIds.length})
+                      </Text>
+                    </TouchableOpacity>
                   </ScrollView>
 
                   <ScrollView nestedScrollEnabled style={{ maxHeight: 150 }} contentContainerStyle={{ gap: 4 }}>
@@ -1377,13 +1610,13 @@ export const FullSearchResultsView: React.FC = () => {
 
       {/* 결과 요약 바 */}
       <View style={styles.summaryBar}>
-        <Text style={styles.summaryText}>
+        <Text style={styles.summaryText} accessibilityLiveRegion="polite">
           {activeSmartBoard && filters.searchQuery.trim()
-            ? `⚡ ${activeSmartBoard.name} 안에서 "${filters.searchQuery.trim()}" 검색 결과 총 ${visibleMatches.length}건 (제목→태그·발췌→본문 가중치 순)`
+            ? `⚡ ${activeSmartBoard.name} 안에서 "${filters.searchQuery.trim()}" 검색 결과 문서 ${uniqueDocCount}개 · 일치 ${visibleMatches.length}곳 (제목→태그·발췌→본문 가중치 순)`
             : filters.searchQuery.trim()
-            ? `"${filters.searchQuery.trim()}" 검색 결과 총 ${visibleMatches.length}건 (제목→태그·발췌→본문 가중치 순)`
+            ? `"${filters.searchQuery.trim()}" 검색 결과 문서 ${uniqueDocCount}개 · 일치 ${visibleMatches.length}곳 (제목→태그·발췌→본문 가중치 순)`
             : activeSmartBoard
-            ? `⚡ 저장한 검색 [${activeSmartBoard.name}]: ${activeSmartBoard.description} (${visibleMatches.length}건)`
+            ? `⚡ 저장한 검색 [${activeSmartBoard.name}]: ${activeSmartBoard.description} (문서 ${uniqueDocCount}개 · 일치 ${visibleMatches.length}곳)`
             : '검색어를 입력하거나 저장한 검색을 선택하면 메모·PDF·발췌·주석을 즉시 찾습니다.'}
         </Text>
       </View>

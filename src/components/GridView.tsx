@@ -306,6 +306,7 @@ export interface GridViewProps {
 export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
   const { width, fontScale } = useWindowDimensions();
   const [isColorFilterOpen, setIsColorFilterOpen] = useState(false);
+  const [isSortMenuOpen, setIsSortMenuOpen] = useState(false);
   const [isSmartBoardBarOpen, setIsSmartBoardBarOpen] = useState(false);
   const [isTodayHubOpen, setIsTodayHubOpen] = useState(true);
   const [revealedCardId, setRevealedCardId] = useState<string | null>(null);
@@ -823,6 +824,22 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
     }
   }, [activeBoardId]);
 
+  const visibleNoteIdSet = useMemo(
+    () => new Set(filteredNotes.map((n) => n.id)),
+    [filteredNotes]
+  );
+
+  const visibleSelectedNoteIds = useMemo(
+    () => selectedNoteIds.filter((id) => visibleNoteIdSet.has(id)),
+    [selectedNoteIds, visibleNoteIdSet]
+  );
+
+  // 보드 변경 시 숨겨진 메모가 실수로 일괄 이동/삭제되지 않도록 선택 해제
+  useEffect(() => {
+    setSelectedNoteIds([]);
+    setBatchSubPanel('none');
+  }, [activeBoardId]);
+
   const toggleNoteSelection = useCallback((id: string) => {
     setSelectedNoteIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
@@ -831,8 +848,8 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
 
   const handleBatchNotes = useCallback(
     (patch: Parameters<typeof batchUpdateNotes>[1], message: string) => {
-      if (selectedNoteIds.length === 0) return;
-      const snapshots = batchUpdateNotes(selectedNoteIds, patch);
+      if (visibleSelectedNoteIds.length === 0) return;
+      const snapshots = batchUpdateNotes(visibleSelectedNoteIds, patch);
       if (snapshots.length > 0) {
         setBatchUndoState({ message, snapshots });
       }
@@ -841,7 +858,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
       setBatchSubPanel('none');
       setBatchTagInput('');
     },
-    [selectedNoteIds, batchUpdateNotes]
+    [visibleSelectedNoteIds, batchUpdateNotes]
   );
 
   const renderVirtualNoteRow = useCallback(
@@ -1672,15 +1689,20 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
                 ? '전체 보드 검색 결과 '
                 : filters.selectedColor
                 ? `${uiPrefs?.colorLabels?.[filters.selectedColor] || NOTE_COLORS[filters.selectedColor]?.name} 메모 `
-                : '메모 '}
-              <Text style={styles.noteCountBold}>({filteredNotes.length})</Text>
+                : '내 메모 '}
+              <Text style={styles.noteCountBold}>
+                ({useAllBoardsForLiveSearch ? filteredNotes.length : pinnedUserNotes.length + otherUserNotes.length})
+              </Text>
+              {!useAllBoardsForLiveSearch && tourSampleNotes.length > 0
+                ? ` · 예시 ${tourSampleNotes.length}`
+                : ''}
             </Text>
             <Text style={styles.sortMemoryNotice} numberOfLines={1}>
               고정 메모 상단 유지 · {currentBoardLabel} 정렬: {currentSortLabel}
             </Text>
           </View>
 
-          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 5 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-start', gap: 5, flexShrink: 1, maxWidth: '100%' }}>
             {!isSearchOpen && (
               <TouchableOpacity
                 style={[
@@ -1821,33 +1843,85 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
             </TouchableOpacity>
 
             <TouchableOpacity
-              style={styles.sortSelectorBtn}
-              onPress={() => {
-                const sortList: SortOption[] = ['updated', 'created', 'title', 'color'];
-                const cur = filters.sortBy || 'updated';
-                const next = sortList[(sortList.indexOf(cur) + 1) % sortList.length];
-                setSortBy(next);
-              }}
+              style={[
+                styles.sortSelectorBtn,
+                isSortMenuOpen && { backgroundColor: '#EFF6FF', borderColor: '#93C5FD' },
+              ]}
+              onPress={() => setIsSortMenuOpen((prev) => !prev)}
               accessibilityRole="button"
-              accessibilityLabel="메모 정렬 기준 변경"
+              accessibilityState={{ expanded: isSortMenuOpen }}
+              accessibilityLabel="메모 정렬 기준 메뉴 열기"
               activeOpacity={0.7}
             >
-              <ArrowUpDown size={12} color="#475569" />
-              <Text style={styles.sortSelectorText}>{currentSortLabel}</Text>
+              <ArrowUpDown size={12} color={isSortMenuOpen ? '#1D4ED8' : '#475569'} />
+              <Text style={[styles.sortSelectorText, isSortMenuOpen && { color: '#1D4ED8' }]}>
+                {currentSortLabel}
+              </Text>
             </TouchableOpacity>
           </View>
         </View>
+
+        {isSortMenuOpen && (
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 6,
+              paddingTop: 6,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: '700', color: '#64748B' }}>정렬 기준:</Text>
+            {(
+              [
+                { id: 'updated', label: '최근 수정순' },
+                { id: 'created', label: '최근 작성순' },
+                { id: 'title', label: '제목순' },
+                { id: 'color', label: '색상순' },
+                { id: 'reminder', label: '알림순' },
+              ] as Array<{ id: SortOption; label: string }>
+            ).map((opt) => {
+              const active = (filters.sortBy || 'updated') === opt.id;
+              return (
+                <TouchableOpacity
+                  key={`sort_opt_${opt.id}`}
+                  style={[
+                    styles.sortSelectorBtn,
+                    active && { backgroundColor: '#1D4ED8', borderColor: '#1D4ED8' },
+                  ]}
+                  onPress={() => {
+                    setSortBy(opt.id);
+                    setIsSortMenuOpen(false);
+                  }}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: active, selected: active }}
+                  accessibilityLabel={`${opt.label}으로 정렬`}
+                >
+                  <Text
+                    style={[
+                      styles.sortSelectorText,
+                      active && { color: '#FFFFFF', fontWeight: '800' },
+                    ]}
+                  >
+                    {active ? '✓ ' : ''}{opt.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
 
         {/* 다중 선택 일괄 작업 바 */}
         {isSelectionMode && (
           <View style={styles.batchToolbar}>
             <View style={styles.batchToolbarRow}>
-              <Text style={styles.batchCountBadge}>{selectedNoteIds.length}개 선택됨</Text>
+              <Text style={styles.batchCountBadge}>{visibleSelectedNoteIds.length}개 선택됨</Text>
               <TouchableOpacity
                 style={styles.batchActionBtn}
+                disabled={filteredNotes.length === 0}
                 onPress={() =>
                   setSelectedNoteIds(
-                    selectedNoteIds.length === filteredNotes.length
+                    filteredNotes.length > 0 && visibleSelectedNoteIds.length === filteredNotes.length
                       ? []
                       : filteredNotes.map((n) => n.id)
                   )
@@ -1855,12 +1929,14 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
                 accessibilityRole="button"
               >
                 <Text style={styles.batchActionBtnText}>
-                  {selectedNoteIds.length === filteredNotes.length ? '선택 해제' : '전체 선택'}
+                  {filteredNotes.length > 0 && visibleSelectedNoteIds.length === filteredNotes.length
+                    ? '선택 해제'
+                    : '전체 선택'}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.batchActionBtn}
-                disabled={selectedNoteIds.length === 0}
+                disabled={visibleSelectedNoteIds.length === 0}
                 onPress={() => setBatchSubPanel((p) => (p === 'board' ? 'none' : 'board'))}
                 accessibilityRole="button"
               >
@@ -1868,7 +1944,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.batchActionBtn}
-                disabled={selectedNoteIds.length === 0}
+                disabled={visibleSelectedNoteIds.length === 0}
                 onPress={() => setBatchSubPanel((p) => (p === 'tag' ? 'none' : 'tag'))}
                 accessibilityRole="button"
               >
@@ -1876,7 +1952,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.batchActionBtn}
-                disabled={selectedNoteIds.length === 0}
+                disabled={visibleSelectedNoteIds.length === 0}
                 onPress={() => setBatchSubPanel((p) => (p === 'color' ? 'none' : 'color'))}
                 accessibilityRole="button"
               >
@@ -1884,11 +1960,11 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.batchActionBtn}
-                disabled={selectedNoteIds.length === 0}
+                disabled={visibleSelectedNoteIds.length === 0}
                 onPress={() =>
                   handleBatchNotes(
                     { isArchived: true },
-                    `${selectedNoteIds.length}개 메모를 보관함으로 이동했습니다.`
+                    `${visibleSelectedNoteIds.length}개 메모를 보관함으로 이동했습니다.`
                   )
                 }
                 accessibilityRole="button"
@@ -1897,11 +1973,11 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.batchActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}
-                disabled={selectedNoteIds.length === 0}
+                disabled={visibleSelectedNoteIds.length === 0}
                 onPress={() =>
                   handleBatchNotes(
                     { isDeleted: true },
-                    `${selectedNoteIds.length}개 메모를 휴지통으로 이동했습니다.`
+                    `${visibleSelectedNoteIds.length}개 메모를 휴지통으로 이동했습니다.`
                   )
                 }
                 accessibilityRole="button"
@@ -1912,7 +1988,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </TouchableOpacity>
             </View>
 
-            {batchSubPanel === 'board' && selectedNoteIds.length > 0 && (
+            {batchSubPanel === 'board' && visibleSelectedNoteIds.length > 0 && (
               <View style={styles.batchSubRow}>
                 {boards
                   .filter((b) => b.id !== 'all')
@@ -1923,7 +1999,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
                       onPress={() =>
                         handleBatchNotes(
                           { boardId: b.id, isInbox: false },
-                          `${selectedNoteIds.length}개 메모를 '${b.name}' 보드로 이동했습니다.`
+                          `${visibleSelectedNoteIds.length}개 메모를 '${b.name}' 보드로 이동했습니다.`
                         )
                       }
                       accessibilityRole="button"
@@ -1934,7 +2010,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </View>
             )}
 
-            {batchSubPanel === 'tag' && selectedNoteIds.length > 0 && (
+            {batchSubPanel === 'tag' && visibleSelectedNoteIds.length > 0 && (
               <View style={styles.batchSubRow}>
                 <TextInput
                   style={styles.batchTagInput}
@@ -1954,7 +2030,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
                     if (tagsToAdd.length === 0) return;
                     handleBatchNotes(
                       { addTags: tagsToAdd },
-                      `${selectedNoteIds.length}개 메모에 #${tagsToAdd.join(' #')} 태그를 추가했습니다.`
+                      `${visibleSelectedNoteIds.length}개 메모에 #${tagsToAdd.join(' #')} 태그를 추가했습니다.`
                     );
                   }}
                   accessibilityRole="button"
@@ -1964,7 +2040,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
               </View>
             )}
 
-            {batchSubPanel === 'color' && selectedNoteIds.length > 0 && (
+            {batchSubPanel === 'color' && visibleSelectedNoteIds.length > 0 && (
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
@@ -1984,7 +2060,7 @@ export const GridView: React.FC<GridViewProps> = ({ onOpenTourModal } = {}) => {
                         recordRecentColor(cKey);
                         handleBatchNotes(
                           { color: cKey },
-                          `${selectedNoteIds.length}개 메모 색상을 ${customLabel || cfg.name}(으)로 변경했습니다.`
+                          `${visibleSelectedNoteIds.length}개 메모 색상을 ${customLabel || cfg.name}(으)로 변경했습니다.`
                         );
                       }}
                       accessibilityRole="button"
@@ -2303,6 +2379,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
   },
   noteCountText: {
     fontSize: 12.5,

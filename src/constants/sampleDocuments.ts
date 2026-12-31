@@ -84,13 +84,22 @@ Reverse Process: 학습된 신경망을 통해 노이즈를 예측하고 역방�
   },
 ];
 
-export function getSampleDocumentForNote(noteTitle?: string, pdfName?: string): SampleDocument {
-  const query = (pdfName || noteTitle || '').toLowerCase();
-  const found = SAMPLE_DOCUMENTS.find(
-    (doc) =>
-      query.includes(doc.name.toLowerCase()) ||
-      doc.name.toLowerCase().includes(query) ||
-      (doc.id && query.includes(doc.id.toLowerCase()))
+export function findMatchingSampleDocument(
+  noteTitle?: string,
+  pdfName?: string
+): SampleDocument | null {
+  const query = (pdfName || noteTitle || '').trim().toLowerCase();
+  if (!query) return null;
+  return (
+    SAMPLE_DOCUMENTS.find(
+      (doc) =>
+        query === doc.name.toLowerCase() ||
+        query.includes(doc.name.toLowerCase()) ||
+        (Boolean(doc.id) && query.includes(doc.id.toLowerCase()))
+    ) || null
   );
-  return found || SAMPLE_DOCUMENTS[0];
+}
+
+export function getSampleDocumentForNote(noteTitle?: string, pdfName?: string): SampleDocument {
+  return findMatchingSampleDocument(noteTitle, pdfName) || SAMPLE_DOCUMENTS[0];
 }

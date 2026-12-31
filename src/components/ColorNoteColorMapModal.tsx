@@ -10,6 +10,7 @@ import {
 import { Check, X, Palette } from 'lucide-react-native';
 import { NoteColorId } from '../types/note';
 import { NOTE_COLORS, COLOR_KEYS } from '../constants/colors';
+import { useNoteStore } from '../store/useNoteStore';
 import { useWebEscapeKey } from '../utils/useWebEscapeKey';
 
 interface ColorNoteColorMapModalProps {
@@ -25,6 +26,7 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
   onSelectColor,
   onClose,
 }) => {
+  const colorLabels = useNoteStore((s) => s.uiPrefs?.colorLabels);
   useWebEscapeKey(visible, onClose);
 
   if (!visible) return null;
@@ -58,7 +60,7 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
                   { backgroundColor: NOTE_COLORS[currentColor]?.cardBorder || '#CA8A04' },
                 ]}
               />
-              <Text style={styles.title}>ColorNote 컬러 맵 선택</Text>
+              <Text style={styles.title}>메모 색상 선택</Text>
             </View>
             <TouchableOpacity
               onPress={onClose}
@@ -80,6 +82,10 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
             {COLOR_KEYS.map((k) => {
               const cfg = NOTE_COLORS[k];
               const isSelected = currentColor === k;
+              const customLabel = colorLabels?.[k]?.trim();
+              const accessibleLabel = customLabel
+                ? `${customLabel} (${cfg.name})`
+                : cfg.name;
               return (
                 <TouchableOpacity
                   key={k}
@@ -92,6 +98,9 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
                     onSelectColor(k);
                     onClose();
                   }}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: isSelected, selected: isSelected }}
+                  accessibilityLabel={`${accessibleLabel} 색상`}
                   activeOpacity={0.8}
                 >
                   <View
@@ -110,7 +119,7 @@ export const ColorNoteColorMapModal: React.FC<ColorNoteColorMapModalProps> = ({
                     ]}
                     numberOfLines={1}
                   >
-                    {cfg.name}
+                    {customLabel || cfg.name}
                   </Text>
                 </TouchableOpacity>
               );

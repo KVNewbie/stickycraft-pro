@@ -46,6 +46,10 @@ export default function App() {
   const isSearchOpen = useNoteStore((s) => s.isSearchOpen);
   const isFullSearchOpen = useNoteStore((s) => s.isFullSearchOpen);
   const isLoading = useNoteStore((s) => s.isLoading);
+  const storageLoadError = useNoteStore((s) => s.storageLoadError);
+  const storageSaveError = useNoteStore((s) => s.storageSaveError);
+  const retryPersistNotes = useNoteStore((s) => s.retryPersistNotes);
+  const clearStorageSaveError = useNoteStore((s) => s.clearStorageSaveError);
   const activeEditorType = useNoteStore((s) => s.activeEditorType);
   const selectedNoteForDedicatedEditor = useNoteStore((s) => s.selectedNoteForDedicatedEditor);
   const isReminderModalOpen = useNoteStore((s) => s.isReminderModalOpen);
@@ -225,6 +229,110 @@ export default function App() {
           {/* ColorNote 상태표시줄 고정 알림 배너 */}
           <StatusBarPinBanner />
           <NoteManagementFeedback />
+
+          {/* 그리드 이외의 보기(캔버스·달력)에서도 저장소 열기 오류를 즉시 복구할 수 있는 공통 배너 */}
+          {storageLoadError && viewMode !== 'grid' && (
+            <View
+              accessibilityRole="alert"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                backgroundColor: '#FEF2F2',
+                borderBottomWidth: 1,
+                borderBottomColor: '#FCA5A5',
+                paddingHorizontal: 14,
+                paddingVertical: 9,
+              }}
+            >
+              <Text style={{ flex: 1, fontSize: 12, fontWeight: '700', color: '#991B1B' }}>
+                {storageLoadError}
+              </Text>
+              <TouchableOpacity
+                onPress={() => void loadInitialData()}
+                accessibilityRole="button"
+                accessibilityLabel="저장소 다시 불러오기"
+                style={{
+                  backgroundColor: '#DC2626',
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 7,
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>다시 불러오기</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setIsBackupModalOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel="백업에서 복원 열기"
+                style={{
+                  backgroundColor: '#FFFFFF',
+                  borderWidth: 1,
+                  borderColor: '#FCA5A5',
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 7,
+                }}
+              >
+                <Text style={{ color: '#991B1B', fontSize: 11.5, fontWeight: '800' }}>백업 복원</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {/* 카드·보드·일정 저장 실패 시 모든 보기에서 재시도 가능한 전역 배너 */}
+          {storageSaveError && (
+            <View
+              accessibilityRole="alert"
+              accessibilityLiveRegion="assertive"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                backgroundColor: '#FFFBEB',
+                borderBottomWidth: 1,
+                borderBottomColor: '#FCD34D',
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+              }}
+            >
+              <Text style={{ flex: 1, minWidth: 160, fontSize: 12, fontWeight: '700', color: '#92400E' }}>
+                ⚠️ {storageSaveError}
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <TouchableOpacity
+                  onPress={() => void retryPersistNotes()}
+                  accessibilityRole="button"
+                  accessibilityLabel="변경 사항 다시 저장"
+                  style={{
+                    backgroundColor: '#B45309',
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 7,
+                  }}
+                >
+                  <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>다시 저장</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => clearStorageSaveError()}
+                  accessibilityRole="button"
+                  accessibilityLabel="저장 오류 안내 닫기"
+                  style={{
+                    backgroundColor: '#FFFFFF',
+                    borderWidth: 1,
+                    borderColor: '#FCD34D',
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 7,
+                  }}
+                >
+                  <Text style={{ color: '#92400E', fontSize: 11.5, fontWeight: '700' }}>닫기</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
 
           {/* Search & Filter Bar (Toggled — 검색어 입력 시 단일 통합 검색 결과 목록에 집중) */}
           {isSearchOpen && (

@@ -2098,6 +2098,9 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                       style={[styles.orgActionBtn, pNum === 1 && styles.orgActionBtnDisabled]}
                       disabled={pNum === 1}
                       onPress={() => onMovePage(pNum, pNum - 1)}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: pNum === 1 }}
+                      accessibilityLabel={`P.${pNum} 앞쪽으로 이동`}
                     >
                       <ArrowLeft size={13} color={pNum === 1 ? '#CBD5E1' : '#334155'} />
                     </TouchableOpacity>
@@ -2109,6 +2112,9 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                       ]}
                       disabled={pNum === pdfPages.length}
                       onPress={() => onMovePage(pNum, pNum + 1)}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: pNum === pdfPages.length }}
+                      accessibilityLabel={`P.${pNum} 뒤쪽으로 이동`}
                     >
                       <ArrowRight
                         size={13}
@@ -2119,16 +2125,17 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                     <TouchableOpacity
                       style={styles.orgActionBtn}
                       onPress={() => onRotatePage(pNum)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`P.${pNum} 90도 회전`}
                     >
                       <RotateCw size={13} color="#2563EB" />
                     </TouchableOpacity>
 
                     <TouchableOpacity
                       style={styles.orgActionBtn}
-                      onPress={() => {
-                        handleCopyPagesToClipboard([pNum]);
-                        onDuplicatePage(pNum);
-                      }}
+                      onPress={() => onDuplicatePage(pNum)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`P.${pNum} 복제`}
                     >
                       <Copy size={13} color="#059669" />
                     </TouchableOpacity>
@@ -2136,6 +2143,8 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                     <TouchableOpacity
                       style={styles.orgActionBtn}
                       onPress={() => onInsertBlankPageAfter(pNum)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`P.${pNum} 뒤에 빈 페이지 추가`}
                     >
                       <Plus size={13} color="#7C3AED" />
                     </TouchableOpacity>
@@ -2144,6 +2153,8 @@ export const PdfAcrobatStudioPanel: React.FC<PdfAcrobatStudioPanelProps> = ({
                       <TouchableOpacity
                         style={styles.orgActionBtn}
                         onPress={() => onDeletePage(pNum)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`P.${pNum} 삭제`}
                       >
                         <Trash2 size={13} color="#DC2626" />
                       </TouchableOpacity>

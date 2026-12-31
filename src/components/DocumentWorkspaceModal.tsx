@@ -217,6 +217,9 @@ import {
   computeDocumentWordStats,
   ensurePdfPageRendered,
   hydratePdfPagesInBackground,
+  isPdfBinarySessionOnly,
+  getPdfBinary,
+  persistPdfBinary,
   PdfPasswordError,
   PdfInputSource,
 } from '../utils/pdfEngine';
@@ -550,6 +553,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
     strokes: StrokeWithPage[];
     textBoxes: FreeTextBox[];
     pdfHighlights?: PdfTextHighlightRect[];
+    pageImages?: NoteImage[];
     label?: string;
   };
   const [undoStack, setUndoStack] = useState<WorkspaceUndoEntry[]>([]);
@@ -884,6 +888,8 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
 
   // 음성 녹음 및 오디오 플레이어 독
   const [isRecording, setIsRecording] = useState(false);
+  const [recordStopRequestCount, setRecordStopRequestCount] = useState(0);
+  const [sessionOnlyRetryTick, setSessionOnlyRetryTick] = useState(0);
   const [audioNotes, setAudioNotes] = useState<AudioNote[]>(initialNote?.audioNotes || []);
   const [isAudioDockOpen, setIsAudioDockOpen] = useState(false);
 
@@ -1407,6 +1413,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         spans: tb.spans ? tb.spans.map((s) => ({ ...s })) : undefined,
       })),
       pdfHighlights: pdfHighlightsRef.current.map((h) => ({ ...h })),
+      pageImages: pageImagesRef.current.map((img) => ({ ...img })),
       label,
     };
     const nextUndo = [...undoStackRef.current, entry].slice(-MAX_UNDO_DEPTH);
@@ -1709,6 +1716,12 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
 
   // 저장 및 종료 (발췌 패널이 열려 있는 상태에서 나가더라도 현재 읽는 쪽을 정확히 기록)
   const handleSaveAndExit = async () => {
+    if (isRecording) {
+      setRecordStopRequestCount((c) => c + 1);
+      setExportToastMessage('🎙️ 녹음을 안전하게 중지하고 있습니다. 저장 확인 후 닫아 주세요.');
+      setTimeout(() => setExportToastMessage(null), 2600);
+      return;
+    }
     stopWritingScratch();
     if (isPdfMode && isPdfLauncherOpen && !activeNoteIdRef.current && pdfPages.length === 0) {
       onClose();
@@ -2237,7 +2250,9 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
       setTextBoxes(nextTb);
     }
     if (selectedLassoImageIds.length > 0) {
-      setPageImages((prev) => prev.filter((img) => !selectedLassoImageIds.includes(img.id)));
+      const nextImgs = pageImagesRef.current.filter((img) => !selectedLassoImageIds.includes(img.id));
+      pageImagesRef.current = nextImgs;
+      setPageImages(nextImgs);
     }
     clearLassoSelection();
     setExportToastMessage(`${count}개 객체가 삭제되었습니다.`);
@@ -2273,6 +2288,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         spans: tb.spans ? tb.spans.map((s) => ({ ...s })) : undefined,
       })),
       pdfHighlights: pdfHighlightsRef.current.map((h) => ({ ...h })),
+      pageImages: pageImagesRef.current.map((img) => ({ ...img })),
     };
     const newRedo = [...redoStackRef.current, currentEntry].slice(-MAX_UNDO_DEPTH);
     undoStackRef.current = newUndo;
@@ -2287,6 +2303,10 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
       pdfHighlightsRef.current = prevSnapshot.pdfHighlights;
       setPdfHighlights(prevSnapshot.pdfHighlights);
     }
+    if (prevSnapshot.pageImages !== undefined) {
+      pageImagesRef.current = prevSnapshot.pageImages;
+      setPageImages(prevSnapshot.pageImages);
+    }
   };
 
   const handleRedo = () => {
@@ -2300,6 +2320,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         spans: tb.spans ? tb.spans.map((s) => ({ ...s })) : undefined,
       })),
       pdfHighlights: pdfHighlightsRef.current.map((h) => ({ ...h })),
+      pageImages: pageImagesRef.current.map((img) => ({ ...img })),
     };
     const newUndo = [...undoStackRef.current, currentEntry].slice(-MAX_UNDO_DEPTH);
     redoStackRef.current = newRedo;
@@ -2313,6 +2334,10 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
     if (nextSnapshot.pdfHighlights !== undefined) {
       pdfHighlightsRef.current = nextSnapshot.pdfHighlights;
       setPdfHighlights(nextSnapshot.pdfHighlights);
+    }
+    if (nextSnapshot.pageImages !== undefined) {
+      pageImagesRef.current = nextSnapshot.pageImages;
+      setPageImages(nextSnapshot.pageImages);
     }
   };
 
@@ -2938,14 +2963,23 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
     if (Platform.OS !== 'web' || typeof window === 'undefined') return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e as any).isComposing || (e as any).keyCode === 229) return;
+
+      const targetHtml = e.target as HTMLElement | null;
+      const closestDialog = targetHtml?.closest?.('[role="dialog"], [aria-modal="true"]');
+      const inDialog = Boolean(
+        closestDialog && !closestDialog.querySelector?.('[data-pdf-workspace-root="true"]')
+      );
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (inDialog) return;
         e.preventDefault();
         setIsCommandPaletteOpen((prev) => !prev);
         return;
       }
 
-      const targetHtml = e.target as HTMLElement | null;
       const tag = targetHtml?.tagName?.toLowerCase();
+      const role = targetHtml?.getAttribute?.('role');
       const isRichEditor = Boolean(targetHtml?.closest?.('[data-rich-editor="true"]'));
       if (isRichEditor) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -2961,7 +2995,18 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         }
         return;
       }
-      if (tag === 'input' || tag === 'textarea') return;
+      if (
+        inDialog ||
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        tag === 'button' ||
+        tag === 'a' ||
+        role === 'button' ||
+        targetHtml?.isContentEditable
+      ) {
+        return;
+      }
 
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault();
@@ -2997,7 +3042,10 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         if (selectedPageImageIdRef.current) {
           e.preventDefault();
           const targetId = selectedPageImageIdRef.current;
-          setPageImages((prev) => prev.filter((img) => img.id !== targetId));
+          pushUndoSnapshot(strokesRef.current, textBoxesRef.current, '이미지 삭제');
+          const nextImgs = pageImagesRef.current.filter((img) => img.id !== targetId);
+          pageImagesRef.current = nextImgs;
+          setPageImages(nextImgs);
           setSelectedPageImageId(null);
           return;
         }
@@ -3029,6 +3077,13 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
 
     const handleWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
+        const targetHtml = e.target as HTMLElement | null;
+        const closestDialog = targetHtml?.closest?.('[role="dialog"], [aria-modal="true"]');
+        if (closestDialog && !closestDialog.querySelector?.('[data-pdf-workspace-root="true"]')) return;
+        const inCanvasViewport = Boolean(
+          targetHtml?.closest?.('[data-pdf-canvas-viewport="true"]')
+        );
+        if (!inCanvasViewport) return;
         e.preventDefault();
         const delta = e.deltaY < 0 ? 0.1 : -0.1;
         setZoomLevel((z) => Math.max(0.5, Math.min(2.2, Number((z + delta).toFixed(2)))));
@@ -3153,7 +3208,10 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
   }, []);
 
   const handleDeletePageImage = React.useCallback((imgId: string) => {
-    setPageImages((prev) => prev.filter((img) => img.id !== imgId));
+    pushUndoSnapshot(strokesRef.current, textBoxesRef.current, '이미지 삭제');
+    const nextImgs = pageImagesRef.current.filter((img) => img.id !== imgId);
+    pageImagesRef.current = nextImgs;
+    setPageImages(nextImgs);
     setSelectedPageImageId((cur) => (cur === imgId ? null : cur));
   }, []);
 
@@ -6366,7 +6424,11 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
 
   if (isPdfMode && isPdfLauncherOpen) {
     return (
-      <SafeAreaView style={styles.workspaceContainer} edges={['top', 'left', 'right', 'bottom']}>
+      <SafeAreaView
+        style={styles.workspaceContainer}
+        edges={['top', 'left', 'right', 'bottom']}
+        {...(Platform.OS === 'web' ? ({ dataSet: { pdfWorkspaceRoot: 'true' } } as any) : {})}
+      >
         <PdfOpenLauncherView
           existingPdfNotes={existingPdfNotes}
           onOpenUploadedPdf={(fileName, pages, initialTab, meta, extra) => {
@@ -6493,10 +6555,14 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
   }
 
   return (
-    <SafeAreaView style={styles.workspaceContainer} edges={['top', 'left', 'right', 'bottom']}>
+    <SafeAreaView
+      style={styles.workspaceContainer}
+      edges={['top', 'left', 'right', 'bottom']}
+      {...(Platform.OS === 'web' ? ({ dataSet: { pdfWorkspaceRoot: 'true' } } as any) : {})}
+    >
       {/* 1. 상단 고정 내비게이션 바: 좌측 [← · 제목] + 우측 [페이지 · 사이드노트 · 저장] 고정 (어떤 화면에서도 저장 버튼 비잘림) */}
-      <View style={[styles.topNavigationBar, isFullscreen && { display: 'none' }]}>
-        <View style={[styles.navLeft, { minWidth: 0, flex: 1 }]}>
+      <View style={[styles.topNavigationBar, !isWideScreen && { paddingHorizontal: 8, gap: 4 }, isFullscreen && { display: 'none' }]}>
+        <View style={[styles.navLeft, { minWidth: 0, flex: 1, gap: isWideScreen ? 10 : 6 }]}>
           <TouchableOpacity
             style={styles.backBtn}
             onPress={handleSaveAndExit}
@@ -6518,8 +6584,10 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
               <TouchableOpacity
                 disabled={autosaveStatus !== 'error'}
                 onPress={flushAutosave}
+                accessibilityRole={autosaveStatus === 'error' ? 'button' : 'text'}
                 style={{
                   alignSelf: 'flex-start',
+                  flexShrink: 0,
                   marginTop: 2,
                   paddingHorizontal: 6,
                   paddingVertical: 1,
@@ -6533,16 +6601,20 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
                 }}
               >
                 <Text
-                  style={{
-                    fontSize: 10,
-                    fontWeight: '700',
-                    color:
-                      autosaveStatus === 'error'
-                        ? '#DC2626'
-                        : autosaveStatus === 'saving'
-                        ? '#2563EB'
-                        : '#059669',
-                  }}
+                  numberOfLines={1}
+                  style={[
+                    {
+                      fontSize: 10,
+                      fontWeight: '700',
+                      color:
+                        autosaveStatus === 'error'
+                          ? '#DC2626'
+                          : autosaveStatus === 'saving'
+                          ? '#2563EB'
+                          : '#059669',
+                    },
+                    Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as any) : null,
+                  ]}
                 >
                   {autosaveLabel}
                 </Text>
@@ -6632,6 +6704,74 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
           </TouchableOpacity>
         </View>
       </View>
+
+      {/* 일반 PDF 가져오기/재연결 시 영구 저장소 쓰기 실패로 이번 세션에서만 열리는 경우 경고 및 재시도 배너 (#17) */}
+      {isPdfMode && !isFullscreen && (() => {
+        void sessionOnlyRetryTick;
+        const sessionOnlyIds = Array.from(
+          new Set(
+            pdfPages
+              .map((p) => p?.sourceDocId)
+              .filter((id): id is string => Boolean(id) && isPdfBinarySessionOnly(id))
+          )
+        );
+        if (sessionOnlyIds.length === 0) return null;
+        return (
+          <View
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+              backgroundColor: '#FFFBEB',
+              borderBottomWidth: 1,
+              borderBottomColor: '#FCD34D',
+              paddingHorizontal: 12,
+              paddingVertical: 7,
+            }}
+          >
+            <Text style={{ flex: 1, minWidth: 160, fontSize: 11.5, fontWeight: '700', color: '#92400E' }}>
+              ⚠️ 원본 PDF({sessionOnlyIds.length}개)가 영구 저장소에 기록되지 않아 이번 세션에서만 열립니다. 저장 공간이나 브라우저 권한을 확인하세요.
+            </Text>
+            <TouchableOpacity
+              onPress={() => {
+                void (async () => {
+                  let allOk = true;
+                  for (const docId of sessionOnlyIds) {
+                    const bytes = getPdfBinary(docId);
+                    if (!bytes) {
+                      allOk = false;
+                      continue;
+                    }
+                    const ok = await persistPdfBinary(docId, bytes);
+                    if (!ok) allOk = false;
+                  }
+                  setSessionOnlyRetryTick((t) => t + 1);
+                  setExportToastMessage(
+                    allOk
+                      ? '✓ 원본 PDF를 영구 저장소에 저장했습니다.'
+                      : '⚠️ 여전히 영구 저장소에 쓰지 못했습니다. 저장 공간 확보 후 다시 시도하거나 원본 파일을 따로 보관하세요.'
+                  );
+                  setTimeout(() => setExportToastMessage(null), 2800);
+                })();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="원본 PDF 영구 저장 재시도"
+              style={{
+                backgroundColor: '#B45309',
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 7,
+              }}
+            >
+              <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>저장 재시도</Text>
+            </TouchableOpacity>
+          </View>
+        );
+      })()}
 
       {/* 2. 슬림 보조 제어 바 (필기·문서 관리 + 검색·배율·보기·녹음·내보내기 가로 스크롤) */}
       {!isFullscreen && (
@@ -6907,9 +7047,15 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
 
             <TouchableOpacity
               style={[styles.acrobatToolMiniBtn, isRecording && { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5' }]}
-              onPress={() => setIsRecording((prev) => !prev)}
+              onPress={() => {
+                if (isRecording) {
+                  setRecordStopRequestCount((c) => c + 1);
+                } else {
+                  setIsRecording(true);
+                }
+              }}
               accessibilityRole="button"
-              accessibilityLabel="음성 녹음 시작 또는 중지"
+              accessibilityLabel={isRecording ? '음성 녹음 중지 및 저장' : '음성 녹음 시작'}
             >
               <Mic size={12} color={isRecording ? '#DC2626' : '#475569'} />
               <Text style={[styles.acrobatToolMiniText, isRecording && { color: '#DC2626' }]}>녹음</Text>
@@ -7829,6 +7975,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         <View style={styles.audioFloatingWrapper}>
           <AudioRecordingStudio
             isRecording={isRecording}
+            stopRequestCount={recordStopRequestCount}
             onStopRecording={handleStopRecording}
             onCancelRecording={() => setIsRecording(false)}
           />
@@ -8294,6 +8441,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
         {/* 스크롤 가능한 메인 문서 A4 뷰 (단일 / 연속 스크롤 / 양면 2쪽 지원) */}
         <ScrollView
           ref={canvasScrollRef}
+          dataSet={{ pdfCanvasViewport: 'true' }}
           scrollEnabled={Platform.OS === 'web' ? true : activeTool === 'hand' || isPalmRejectionEnabled}
           style={[
             styles.canvasScrollView,
@@ -8305,6 +8453,7 @@ export const DocumentWorkspaceModal: React.FC<DocumentWorkspaceModalProps> = ({
             styles.canvasScrollContent,
             viewLayout === 'two-up' && styles.canvasScrollContentTwoUp,
             viewLayout === 'continuous' && { gap: 28 },
+            !isWideScreen && { paddingBottom: 220 },
           ]}
           showsVerticalScrollIndicator={true}
           scrollEventThrottle={16}
@@ -12589,6 +12738,7 @@ const styles = StyleSheet.create({
   workspaceContainer: {
     flex: 1,
     backgroundColor: '#0F172A',
+    overflow: 'hidden',
   },
   topNavigationBar: {
     minHeight: 54,
@@ -12619,12 +12769,14 @@ const styles = StyleSheet.create({
   },
   docInfo: {
     flex: 1,
+    minWidth: 0,
   },
   docTitleInput: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
     color: '#0F172A',
     paddingVertical: 0,
+    minWidth: 0,
   },
   docSubtitle: {
     fontSize: 11,

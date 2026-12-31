@@ -8,6 +8,7 @@ import {
   TextInput,
   ScrollView,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import {
   CheckSquare,
@@ -32,6 +33,7 @@ function formatShortKoreanDate(dateStr?: string | null): string | null {
 }
 
 export const CreateNoteBottomSheet: React.FC = () => {
+  const { height: windowHeight } = useWindowDimensions();
   const {
     isCreateNoteSheetOpen,
     pendingCalendarDate,
@@ -143,7 +145,13 @@ export const CreateNoteBottomSheet: React.FC = () => {
           accessible={false}
           onPress={dismissCreateSheet}
         />
-        <View style={styles.sheetContainer} accessibilityViewIsModal role="dialog" aria-modal={true}>
+        <View
+          style={[styles.sheetContainer, { maxHeight: Math.max(240, windowHeight - 24) }]}
+          accessibilityViewIsModal
+          accessibilityLabel={calendarLabel ? `${calendarLabel} 일정 메모 작성` : '새 메모 작성'}
+          role="dialog"
+          aria-modal={true}
+        >
               {/* Top Handle */}
               <View style={styles.handleBar} />
 
@@ -166,6 +174,12 @@ export const CreateNoteBottomSheet: React.FC = () => {
                 </TouchableOpacity>
               </View>
 
+              <ScrollView
+                style={styles.sheetBodyScroll}
+                contentContainerStyle={styles.sheetBodyContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+              >
               {/* 저장 위치 표시 및 보드 변경 */}
               <View style={styles.locationBanner}>
                 <View style={styles.locationTextWrap}>
@@ -327,6 +341,7 @@ export const CreateNoteBottomSheet: React.FC = () => {
                   </View>
                 )}
               </View>
+              </ScrollView>
             </View>
         </View>
     </Modal>
@@ -371,6 +386,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#F1F5F9',
     marginBottom: 12,
+    flexShrink: 0,
+  },
+  sheetBodyScroll: {
+    flexShrink: 1,
+    width: '100%',
+  },
+  sheetBodyContent: {
+    paddingBottom: 6,
   },
   headerTitleWrap: {
     flexDirection: 'row',

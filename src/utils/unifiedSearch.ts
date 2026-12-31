@@ -1003,6 +1003,22 @@ export function noteMatchesSmartBoardQuery(
     return false;
   }
 
+  if (query.color && note.color !== query.color) {
+    return false;
+  }
+
+  if (query.onlyPinned && !note.isPinned) {
+    return false;
+  }
+
+  if (query.onlyHasImages && (!Array.isArray(note.images) || note.images.length === 0)) {
+    return false;
+  }
+
+  if (query.onlyChecklist && (!Array.isArray(note.checklist) || note.checklist.length === 0)) {
+    return false;
+  }
+
   const safeTags = Array.isArray(note.tags)
     ? note.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
     : [];
@@ -1020,6 +1036,7 @@ export function noteMatchesSmartBoardQuery(
   }
 
   if (query.inboxOnly) {
+    if (note.isInbox === false) return false;
     const isUnsorted =
       Boolean(note.isInbox) ||
       note.boardId === 'inbox' ||
